@@ -7,29 +7,27 @@ import { GameEngine } from './engine';
 import {
   GameRecord,
   GameStateRecord,
-  GameStateData,
   Player,
   Phase,
   BuildingType,
+  ActionModeKey,
 } from '../src/types/game';
 import {
   GAME_RULES,
   ALL_BUILDING_TYPES,
+  ALL_ACTION_MODE_KEYS,
   DEFAULT_MAP_SIZE,
   DEFAULT_PLAYER_HEALTH,
   DEFAULT_REWARD_POOL,
-  DEFAULT_MINE_LIMIT,
-  DEFAULT_MINE_LIMIT_INCREASE_DAYS,
-  DEFAULT_ASSASSINATION_COST,
-  ASSASSINATION_COST_MIN,
-  ASSASSINATION_COST_MAX,
+  DEFAULT_NUKE_UNLOCK_DAY,
+  NUKE_UNLOCK_DAY_MIN,
+  NUKE_UNLOCK_DAY_MAX,
   createDefaultBuildingConfig,
+  createDefaultActionModes,
   isValidMapSize,
   isValidPlayerHealth,
   isValidRewardPool,
-  isValidMineLimit,
-  isValidMineLimitIncreaseDays,
-  isValidAssassinationCost,
+  isValidNukeUnlockDay,
   getRewardPerWinner,
   deterministicShuffle,
   generateSafeSpawnPosition,
@@ -42,9 +40,9 @@ export interface StartGameOptions {
   playerHealth?: number;
   rewardPool?: number;
   enabledBuildings?: Partial<Record<BuildingType, boolean>>;
-  mineLimit?: number;
-  mineLimitIncreaseDays?: number;
-  assassinationCost?: number;
+  enabledActionModes?: Partial<Record<ActionModeKey, boolean>>;
+  nukeUnlockDay?: number;
+  participantIds?: string[];
 }
 
 export class GameService {
@@ -107,21 +105,27 @@ export class GameService {
       playerHealth: DEFAULT_PLAYER_HEALTH,
       rewardPool: DEFAULT_REWARD_POOL,
       enabledBuildings: createDefaultBuildingConfig(),
-      mineLimit: DEFAULT_MINE_LIMIT,
-      mineLimitIncreaseDays: DEFAULT_MINE_LIMIT_INCREASE_DAYS,
-      assassinationCost: DEFAULT_ASSASSINATION_COST,
+      enabledActionModes: createDefaultActionModes(),
+      nukeUnlockDay: DEFAULT_NUKE_UNLOCK_DAY,
     };
     db.createGame(game);
     this.log('info', `Game ${gameId} initialized in closed state (waiting to be started).`);
   }
 
   /**
-   * Starts a brand new game, spawning ALL currently registered players.
-   * New players created during a running game will be included in the NEXT game!
+   * Starts a brand new game with the selected registered players.
    */
   startNewGame(options: StartGameOptions = {}): GameRecord {
     const gameId = uuidv4();
-    const allPlayers = db.getAllPlayers();
+    const registeredPlayers = db.getAllPlayers();
+    const selectedIds =
+      options.participantIds === undefined ? null : new Set(options.participantIds);
+    const allPlayers = selectedIds
+      ? registeredPlayers.filter((p) => selectedIds.has(p.id))
+      : registeredPlayers;
+    if (allPlayers.length === 0) {
+      throw new Error('At least one operative must be selected for the new game');
+    }
     const spawnPositions: Array<{ x: number; y: number }> = [];
 
     const mapSize =
@@ -142,20 +146,16 @@ export class GameService {
         enabledBuildings[type] = options.enabledBuildings[type]!;
       }
     }
-    const mineLimit =
-      options.mineLimit !== undefined && isValidMineLimit(options.mineLimit)
-        ? options.mineLimit
-        : DEFAULT_MINE_LIMIT;
-    const mineLimitIncreaseDays =
-      options.mineLimitIncreaseDays !== undefined &&
-      isValidMineLimitIncreaseDays(options.mineLimitIncreaseDays)
-        ? options.mineLimitIncreaseDays
-        : DEFAULT_MINE_LIMIT_INCREASE_DAYS;
-    const assassinationCost =
-      options.assassinationCost !== undefined &&
-      isValidAssassinationCost(options.assassinationCost)
-        ? options.assassinationCost
-        : DEFAULT_ASSASSINATION_COST;
+    const enabledActionModes = createDefaultActionModes();
+    for (const key of ALL_ACTION_MODE_KEYS) {
+      if (typeof options.enabledActionModes?.[key] === 'boolean') {
+        enabledActionModes[key] = options.enabledActionModes[key]!;
+      }
+    }
+    const nukeUnlockDay =
+      options.nukeUnlockDay !== undefined && isValidNukeUnlockDay(options.nukeUnlockDay)
+        ? options.nukeUnlockDay
+        : DEFAULT_NUKE_UNLOCK_DAY;
 
     const playersSnapshot: Record<string, any> = {};
     for (const p of allPlayers) {
@@ -201,9 +201,8 @@ export class GameService {
       playerHealth,
       rewardPool,
       enabledBuildings,
-      mineLimit,
-      mineLimitIncreaseDays,
-      assassinationCost,
+      enabledActionModes,
+      nukeUnlockDay,
     };
     db.createGame(game);
 
@@ -220,7 +219,6 @@ export class GameService {
         playerPriorityOrder: priorityOrder,
         players: playersSnapshot,
         buildings: [],
-        minesPlaced: {},
         events: [],
       },
     };
@@ -423,61 +421,6 @@ export class GameService {
   }
 
   /**
-   * Reconstructs lifetime mine placements from every stored round. This keeps
-   * mines that were later triggered or destroyed included in the player's
-   * limit, and backfills games created before mine counts were persisted.
-   */
-  private getMineCountsUpTo(
-    gameId: string,
-    upToDay: number,
-    currentState: GameStateData
-  ): Record<string, number> {
-    const stored = currentState.minesPlaced ?? {};
-    const history: Record<string, number> = {};
-    const seenMineIds = new Set<string>();
-
-    for (const record of db.getGameStatesUpTo(gameId, upToDay)) {
-      for (const event of record.data.events ?? []) {
-        if (
-          event.type !== 'build' ||
-          event.buildingType !== 'mine' ||
-          !event.playerId
-        ) {
-          continue;
-        }
-        const key =
-          event.buildingId ??
-          `${event.playerId}:${event.toX ?? '?'},${event.toY ?? '?'}:${event.id}`;
-        if (seenMineIds.has(key)) continue;
-        seenMineIds.add(key);
-        history[event.playerId] = (history[event.playerId] ?? 0) + 1;
-      }
-    }
-
-    const stillOnMap: Record<string, number> = {};
-    for (const building of currentState.buildings) {
-      if (building.type === 'mine') {
-        stillOnMap[building.ownerId] = (stillOnMap[building.ownerId] ?? 0) + 1;
-      }
-    }
-
-    const counts: Record<string, number> = {};
-    const playerIds = new Set([
-      ...Object.keys(stored),
-      ...Object.keys(history),
-      ...Object.keys(stillOnMap),
-    ]);
-    for (const playerId of playerIds) {
-      counts[playerId] = Math.max(
-        stored[playerId] ?? 0,
-        history[playerId] ?? 0,
-        stillOnMap[playerId] ?? 0
-      );
-    }
-    return counts;
-  }
-
-  /**
    * Authoritative, atomic round processing from Day N to Day N+1
    */
   processRound(gameId: string, targetPhase: Phase = 'open'): { success: boolean; error?: string } {
@@ -505,12 +448,6 @@ export class GameService {
       const actions = db.getActionsForDay(gameId, day);
       const nextSeed = Math.floor(Math.random() * 900000) + 100000;
 
-      currentState.data.minesPlaced = this.getMineCountsUpTo(
-        gameId,
-        day,
-        currentState.data
-      );
-
       this.log('info', `Resolving Day ${day} actions (${actions.length} action(s))...`);
       const { nextStateData, events, endReason } = GameEngine.resolveRound(
         currentState.data,
@@ -519,10 +456,9 @@ export class GameService {
         game.mapSize,
         game.enabledBuildings,
         game.playerHealth,
-        game.mineLimit,
-        game.mineLimitIncreaseDays,
         day,
-        game.assassinationCost
+        game.enabledActionModes,
+        game.nukeUnlockDay
       );
 
       // Save next Day N+1 state
@@ -661,57 +597,40 @@ export class GameService {
     return { success: true, game };
   }
 
-  /**
-   * Updates the per-player mine limit and how often it increases. The new
-   * rules apply immediately to the current day and all future rounds.
-   */
-  updateMineRules(
-    mineLimit: number,
-    mineLimitIncreaseDays: number
+  updateActionMode(
+    modeKey: ActionModeKey,
+    enabled: boolean
   ): { success: boolean; error?: string; game?: GameRecord } {
-    if (!isValidMineLimit(mineLimit)) {
-      return {
-        success: false,
-        error: `Mine limit must be a whole number between 0 and 99`,
-      };
+    if (!ALL_ACTION_MODE_KEYS.includes(modeKey)) {
+      return { success: false, error: `Unknown action mode: ${modeKey}` };
     }
-    if (!isValidMineLimitIncreaseDays(mineLimitIncreaseDays)) {
-      return {
-        success: false,
-        error: 'Mine limit increase interval must be between 1 and 999 days',
-      };
+    if (typeof enabled !== 'boolean') {
+      return { success: false, error: 'enabled must be a boolean' };
     }
 
     const game = db.getCurrentGame();
     if (!game) return { success: false, error: 'No active game found' };
-    if (game.currentDay === 0 || game.endReason === 'waiting_to_start') {
-      return { success: false, error: 'The game has not started yet.' };
-    }
-    if (game.phase === 'over') {
-      return { success: false, error: 'The game has already concluded.' };
-    }
 
-    game.mineLimit = mineLimit;
-    game.mineLimitIncreaseDays = mineLimitIncreaseDays;
+    game.enabledActionModes = {
+      ...game.enabledActionModes,
+      [modeKey]: enabled,
+    };
     db.updateGame(game);
 
     this.log(
       'info',
-      `Mine limit updated to ${mineLimit} per player (+1 every ${mineLimitIncreaseDays} day(s)) for game ${game.id}.`
+      `${modeKey} ${enabled ? 'enabled' : 'disabled'} for game ${game.id}.`
     );
     return { success: true, game };
   }
 
-  /**
-   * Updates the fixed point cost of assassination. 0 disables the action.
-   */
-  updateAssassinationCost(
-    assassinationCost: number
+  updateNukeUnlockDay(
+    nukeUnlockDay: number
   ): { success: boolean; error?: string; game?: GameRecord } {
-    if (!isValidAssassinationCost(assassinationCost)) {
+    if (!isValidNukeUnlockDay(nukeUnlockDay)) {
       return {
         success: false,
-        error: `Assassination cost must be a whole number between ${ASSASSINATION_COST_MIN} and ${ASSASSINATION_COST_MAX}`,
+        error: `Nuke unlock day must be a whole number between ${NUKE_UNLOCK_DAY_MIN} and ${NUKE_UNLOCK_DAY_MAX}`,
       };
     }
 
@@ -724,14 +643,12 @@ export class GameService {
       return { success: false, error: 'The game has already concluded.' };
     }
 
-    game.assassinationCost = assassinationCost;
+    game.nukeUnlockDay = nukeUnlockDay;
     db.updateGame(game);
 
     this.log(
       'info',
-      assassinationCost === 0
-        ? `Assassination disabled for game ${game.id}.`
-        : `Assassination cost updated to ${assassinationCost} pt(s) for game ${game.id}.`
+      `Nuke unlock day updated to Day ${nukeUnlockDay} for game ${game.id}.`
     );
     return { success: true, game };
   }
@@ -826,6 +743,122 @@ export class GameService {
       );
       db.unlockGame(game.id);
       return { success: false, error: err?.message || 'Failed to end game' };
+    }
+  }
+
+  giveUp(playerId: string): {
+    success: boolean;
+    error?: string;
+    game?: GameRecord;
+    endReason?: GameRecord['endReason'];
+  } {
+    const game = db.getCurrentGame();
+    if (!game) return { success: false, error: 'No active game found' };
+    if (game.phase === 'over') {
+      return { success: false, error: 'The game has already concluded.' };
+    }
+    if (game.currentDay === 0 || game.endReason === 'waiting_to_start') {
+      return { success: false, error: 'The game has not started yet.' };
+    }
+    if (game.phase !== 'open') {
+      return { success: false, error: 'Players can only give up during the open phase' };
+    }
+
+    const locked = db.lockGame(game.id);
+    if (!locked) {
+      return { success: false, error: 'Game is currently locked for processing' };
+    }
+
+    try {
+      const state = db.getGameState(game.id, game.currentDay);
+      if (!state) {
+        throw new Error(`State for Day ${game.currentDay} does not exist`);
+      }
+      const snapshot = state.data.players[playerId];
+      if (!snapshot || !snapshot.isAlive) {
+        throw new Error('You are not an active participant in this game');
+      }
+
+      snapshot.health = 0;
+      snapshot.isAlive = false;
+      state.data.events = [
+        ...(state.data.events ?? []),
+        {
+          id: uuidv4(),
+          type: 'death',
+          playerId,
+          fromX: snapshot.x,
+          fromY: snapshot.y,
+          description: `${snapshot.username} gave up and was eliminated`,
+        },
+      ];
+      db.setPlayerActionsForDay(game.id, game.currentDay, playerId, []);
+      db.saveGameState(state);
+
+      const participants = Object.values(state.data.players);
+      const survivors = participants.filter((p) => p.isAlive);
+      let endReason: GameRecord['endReason'] = null;
+      if (survivors.length > 0 && survivors.every((p) => p.peaceVote === 'yes')) {
+        endReason = 'world_peace';
+      } else if (survivors.length === 0 || (participants.length > 1 && survivors.length === 1)) {
+        endReason = 'last_player_standing';
+      }
+
+      const allPlayers = db.getAllPlayers();
+      for (const p of allPlayers) {
+        if (p.id === playerId) {
+          p.stats.deaths += 1;
+        }
+        if (endReason && state.data.players[p.id]) {
+          p.stats.gamesPlayed += 1;
+          if (endReason === 'world_peace' && state.data.players[p.id].isAlive) {
+            p.stats.worldPeaces += 1;
+          }
+          if (endReason === 'last_player_standing' && state.data.players[p.id].isAlive) {
+            p.stats.lastOneStandings += 1;
+          }
+        }
+        db.savePlayer(p);
+      }
+
+      if (endReason) {
+        const winnerIds = survivors.map((p) => p.id);
+        const reward = this.awardRewardTokens(game, winnerIds, endReason);
+        if (endReason === 'world_peace' && reward.pool > 0) {
+          state.data.events = [
+            ...(state.data.events ?? []),
+            {
+              id: uuidv4(),
+              type: 'world_peace',
+              description:
+                reward.winnerCount > 0
+                  ? `World Peace declared. The ${reward.pool}-token reward pool was split equally among ${reward.winnerCount} surviving winner(s): ${reward.perWinner} token(s) each.`
+                  : `World Peace declared. No surviving winners were available for the ${reward.pool}-token reward pool.`,
+            },
+          ];
+          db.saveGameState(state);
+        }
+
+        const now = new Date();
+        game.phase = 'over';
+        game.endReason = endReason;
+        game.phaseStartedAt = now.toISOString();
+        game.phaseEndsAt = now.toISOString();
+      }
+
+      game.locked = false;
+      db.updateGame(game);
+
+      this.log(
+        'info',
+        `Player ${playerId} gave up during Game ${game.id}${endReason ? ` (ended: ${endReason})` : ''}.`
+      );
+
+      return { success: true, game, endReason };
+    } catch (err: any) {
+      this.log('error', `Failed to process give-up for game ${game.id}: ${err?.message || err}`);
+      db.unlockGame(game.id);
+      return { success: false, error: err?.message || 'Failed to give up' };
     }
   }
 

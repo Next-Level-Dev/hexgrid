@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Clock,
   Coins,
@@ -10,6 +10,7 @@ import {
   Languages,
   LogIn,
   LogOut,
+  Skull,
 } from 'lucide-react';
 import { Player, GameRecord } from '../types/game';
 import { DEFAULT_MAP_SIZE, DEFAULT_PLAYER_HEALTH } from '../game/rules';
@@ -21,6 +22,7 @@ interface HeaderProps {
   viewingDay: number;
   player: Player | null;
   onTogglePeaceVote: () => void;
+  onGiveUp: () => void;
   onOpenAdmin: () => void;
   onOpenLogin: () => void;
   onLogout: () => void;
@@ -32,11 +34,13 @@ export const Header: React.FC<HeaderProps> = ({
   viewingDay,
   player,
   onTogglePeaceVote,
+  onGiveUp,
   onOpenAdmin,
   onOpenLogin,
   onLogout,
 }) => {
   const { language, toggleLanguage, t } = useI18n();
+  const [confirmGiveUp, setConfirmGiveUp] = useState(false);
   const mapSize = game?.mapSize ?? DEFAULT_MAP_SIZE;
   const maxHealth = game?.playerHealth ?? DEFAULT_PLAYER_HEALTH;
   const isUnstarted = !game || game.currentDay === 0 || game.endReason === 'waiting_to_start';
@@ -54,6 +58,18 @@ export const Header: React.FC<HeaderProps> = ({
           : ''
       ).toLocaleUpperCase(language === 'tr' ? 'tr-TR' : 'en-US')
     : '';
+
+  useEffect(() => {
+    setConfirmGiveUp(false);
+  }, [game?.id, game?.currentDay, player?.id, player?.isAlive]);
+
+  const canGiveUp =
+    !!player &&
+    !isUnstarted &&
+    player.isAlive &&
+    !isHistorical &&
+    !isClosed &&
+    !isGameOver;
 
   const formatTimer = (totalSeconds: number) => {
     if (isUnstarted) return t('WAITING TO LAUNCH');
@@ -202,6 +218,31 @@ export const Header: React.FC<HeaderProps> = ({
                   <Handshake className="w-3.5 h-3.5" />
                   <span className="hidden md:inline">
                     {player.peaceVote === 'yes' ? t('Peace: YES') : t('Peace: NO')}
+                  </span>
+                </button>
+              )}
+
+              {canGiveUp && (
+                <button
+                  onClick={() => {
+                    if (!confirmGiveUp) {
+                      setConfirmGiveUp(true);
+                      return;
+                    }
+                    setConfirmGiveUp(false);
+                    onGiveUp();
+                  }}
+                  title={t('Give up and be eliminated for this match')}
+                  aria-label={confirmGiveUp ? t('Confirm Give Up') : t('Give Up')}
+                  className={`text-xs px-2 py-1.5 rounded-lg border font-medium flex items-center gap-1 transition-colors ${
+                    confirmGiveUp
+                      ? 'bg-red-950 text-red-300 border-red-600 hover:bg-red-900'
+                      : 'bg-zinc-800 text-zinc-400 border-zinc-700 hover:text-red-300 hover:border-red-700'
+                  }`}
+                >
+                  <Skull className="w-3.5 h-3.5" />
+                  <span className="hidden md:inline">
+                    {confirmGiveUp ? t('Confirm Give Up') : t('Give Up')}
                   </span>
                 </button>
               )}

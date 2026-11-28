@@ -17,18 +17,21 @@ import {
   AlertTriangle,
   Trash2,
 } from 'lucide-react';
-import { Player, GameRecord, BuildingType } from '../types/game';
+import { Player, GameRecord, BuildingType, ActionModeKey } from '../types/game';
 import { useI18n } from '../i18n';
 import {
   ALL_BUILDING_TYPES,
+  ALL_ACTION_MODE_KEYS,
+  ACTION_MODE_LABELS,
   DEFAULT_MAP_SIZE,
   DEFAULT_PLAYER_HEALTH,
   DEFAULT_REWARD_POOL,
-  DEFAULT_MINE_LIMIT,
-  DEFAULT_MINE_LIMIT_INCREASE_DAYS,
-  DEFAULT_ASSASSINATION_COST,
+  DEFAULT_NUKE_UNLOCK_DAY,
   MAP_SIZE_OPTIONS,
   PLAYER_HEALTH_OPTIONS,
+  NUKE_UNLOCK_DAY_MAX,
+  NUKE_UNLOCK_DAY_MIN,
+  createDefaultActionModes,
   createDefaultBuildingConfig,
 } from '../game/rules';
 
@@ -37,6 +40,7 @@ const BUILDING_LABELS: Record<BuildingType, string> = {
   outpost: 'Outpost',
   silo: 'Nuclear Silo',
   bank: 'Bank',
+  signal_blocker: 'Signal Jammer',
 };
 
 interface StartGameConfig {
@@ -44,9 +48,9 @@ interface StartGameConfig {
   playerHealth: number;
   rewardPool: number;
   enabledBuildings: Record<BuildingType, boolean>;
-  mineLimit: number;
-  mineLimitIncreaseDays: number;
-  assassinationCost: number;
+  enabledActionModes: Record<ActionModeKey, boolean>;
+  nukeUnlockDay: number;
+  participantIds: string[];
 }
 
 interface AdminPanelProps {
@@ -59,9 +63,9 @@ interface AdminPanelProps {
   onResetGame: () => void;
   onStartGame: (config: StartGameConfig) => void;
   onToggleBuilding: (buildingType: BuildingType, enabled: boolean) => void;
+  onToggleActionMode: (modeKey: ActionModeKey, enabled: boolean) => void;
   onUpdateRewardPool: (rewardPool: number) => void;
-  onUpdateMineRules: (mineLimit: number, mineLimitIncreaseDays: number) => void;
-  onUpdateAssassinationCost: (assassinationCost: number) => void;
+  onUpdateNukeUnlockDay: (nukeUnlockDay: number) => void;
   onEndGameWorldPeace: () => void;
   isProcessing: boolean;
 }
@@ -76,9 +80,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   onResetGame,
   onStartGame,
   onToggleBuilding,
+  onToggleActionMode,
   onUpdateRewardPool,
-  onUpdateMineRules,
-  onUpdateAssassinationCost,
+  onUpdateNukeUnlockDay,
   onEndGameWorldPeace,
   isProcessing,
 }) => {
@@ -113,23 +117,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [startPlayerHealth, setStartPlayerHealth] = useState<number>(DEFAULT_PLAYER_HEALTH);
   const [startRewardPool, setStartRewardPool] = useState<number>(DEFAULT_REWARD_POOL);
   const [activeRewardPool, setActiveRewardPool] = useState<number>(DEFAULT_REWARD_POOL);
-  const [startMineLimit, setStartMineLimit] = useState<number>(DEFAULT_MINE_LIMIT);
-  const [startMineLimitIncreaseDays, setStartMineLimitIncreaseDays] = useState<number>(
-    DEFAULT_MINE_LIMIT_INCREASE_DAYS
-  );
-  const [activeMineLimit, setActiveMineLimit] = useState<number>(DEFAULT_MINE_LIMIT);
-  const [activeMineLimitIncreaseDays, setActiveMineLimitIncreaseDays] = useState<number>(
-    DEFAULT_MINE_LIMIT_INCREASE_DAYS
-  );
-  const [startAssassinationCost, setStartAssassinationCost] = useState<number>(
-    DEFAULT_ASSASSINATION_COST
-  );
-  const [activeAssassinationCost, setActiveAssassinationCost] = useState<number>(
-    DEFAULT_ASSASSINATION_COST
-  );
+  const [startNukeUnlockDay, setStartNukeUnlockDay] = useState<number>(DEFAULT_NUKE_UNLOCK_DAY);
+  const [activeNukeUnlockDay, setActiveNukeUnlockDay] = useState<number>(DEFAULT_NUKE_UNLOCK_DAY);
   const [startBuildings, setStartBuildings] = useState<Record<BuildingType, boolean>>(
     createDefaultBuildingConfig()
   );
+  const [startActionModes, setStartActionModes] = useState<Record<ActionModeKey, boolean>>(
+    createDefaultActionModes()
+  );
+  const [startParticipantIds, setStartParticipantIds] = useState<string[]>(() =>
+    allPlayers.map((p) => p.id)
+  );
+  const [startErrorMsg, setStartErrorMsg] = useState<string | null>(null);
 
   // Destructive actions use a 5s hold followed by a two-click confirmation.
   type DangerousAction = 'world_peace' | 'reset';
@@ -168,19 +167,30 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   useEffect(() => {
     if (game && game.currentDay > 0 && game.phase !== 'over') {
       setActiveRewardPool(game.rewardPool);
-      setActiveMineLimit(game.mineLimit);
-      setActiveMineLimitIncreaseDays(game.mineLimitIncreaseDays);
-      setActiveAssassinationCost(game.assassinationCost);
+      setActiveNukeUnlockDay(game.nukeUnlockDay);
     }
   }, [
     game?.id,
     game?.currentDay,
     game?.phase,
     game?.rewardPool,
-    game?.mineLimit,
-    game?.mineLimitIncreaseDays,
-    game?.assassinationCost,
+    game?.nukeUnlockDay,
   ]);
+
+  const knownPlayerIdsRef = useRef<string[]>(allPlayers.map((p) => p.id));
+  useEffect(() => {
+    const currentIds = allPlayers.map((p) => p.id);
+    const knownIds = new Set(knownPlayerIdsRef.current);
+    setStartParticipantIds((prev) => {
+      const selected = new Set(prev);
+      const next = currentIds.filter((id) => selected.has(id) || !knownIds.has(id));
+      knownPlayerIdsRef.current = currentIds;
+      if (next.length === prev.length && next.every((id, index) => id === prev[index])) {
+        return prev;
+      }
+      return next;
+    });
+  }, [allPlayers]);
 
   if (!isOpen) return null;
 
@@ -194,19 +204,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     ? startPlayerHealth
     : game?.playerHealth ?? DEFAULT_PLAYER_HEALTH;
   const shownRewardPool = isStagingNextGame ? startRewardPool : activeRewardPool;
-  const shownMineLimit = isStagingNextGame ? startMineLimit : activeMineLimit;
-  const shownMineLimitIncreaseDays = isStagingNextGame
-    ? startMineLimitIncreaseDays
-    : activeMineLimitIncreaseDays;
-  const mineRulesChanged =
-    !isStagingNextGame &&
-    (activeMineLimit !== game?.mineLimit ||
-      activeMineLimitIncreaseDays !== game?.mineLimitIncreaseDays);
-  const shownAssassinationCost = isStagingNextGame
-    ? startAssassinationCost
-    : activeAssassinationCost;
-  const assassinationCostChanged =
-    !isStagingNextGame && activeAssassinationCost !== game?.assassinationCost;
+  const shownNukeUnlockDay = isStagingNextGame ? startNukeUnlockDay : activeNukeUnlockDay;
+  const nukeUnlockDayChanged =
+    !isStagingNextGame && activeNukeUnlockDay !== game?.nukeUnlockDay;
+  const activeActionModes = game?.enabledActionModes ?? createDefaultActionModes();
+  const shownActionModes = isStagingNextGame ? startActionModes : activeActionModes;
 
   const startHold = (action: DangerousAction) => {
     if (isProcessing || pendingAction || holdIntervalRef.current !== null) return;
@@ -247,6 +249,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       return;
     }
     onToggleBuilding(type, !activeBuildings[type]);
+  };
+
+  const handleActionModeToggle = (modeKey: ActionModeKey) => {
+    if (isStagingNextGame) {
+      setStartActionModes((prev) => ({ ...prev, [modeKey]: !prev[modeKey] }));
+      return;
+    }
+    onToggleActionMode(modeKey, !activeActionModes[modeKey]);
   };
 
   const handleCreatePlayer = async (e: React.FormEvent) => {
@@ -543,53 +553,37 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
             <div className="flex items-center justify-between gap-3">
               <div>
-                <div className="text-[11px] font-bold text-zinc-200">{t('Mine Limit')}</div>
+                <div className="text-[11px] font-bold text-zinc-200">{t('Nuke Unlock Day')}</div>
                 <div className="text-[10px] text-zinc-500">
                   {isStagingNextGame
-                    ? t('Mines each player may place over the whole game. Destroyed mines still count.')
-                    : t('Editable mid-game. Destroyed mines still count toward the total.')}
+                    ? t('Nuclear launches are blocked before this day.')
+                    : t('Editable mid-game. Already-planned launches are rechecked.')}
                 </div>
               </div>
-              <div className="flex flex-wrap items-center justify-end gap-1.5">
+              <div className="flex items-center gap-1.5">
                 <input
                   type="number"
-                  min="0"
-                  max="99"
+                  min={NUKE_UNLOCK_DAY_MIN}
+                  max={NUKE_UNLOCK_DAY_MAX}
                   step="1"
-                  value={shownMineLimit}
+                  value={shownNukeUnlockDay}
                   disabled={isProcessing}
                   onChange={(e) => {
-                    const next = Math.max(0, parseInt(e.target.value, 10) || 0);
-                    if (isStagingNextGame) setStartMineLimit(next);
-                    else setActiveMineLimit(next);
+                    const next = Math.max(
+                      NUKE_UNLOCK_DAY_MIN,
+                      Math.min(NUKE_UNLOCK_DAY_MAX, parseInt(e.target.value, 10) || NUKE_UNLOCK_DAY_MIN)
+                    );
+                    if (isStagingNextGame) setStartNukeUnlockDay(next);
+                    else setActiveNukeUnlockDay(next);
                   }}
                   className="w-16 bg-zinc-950 border border-zinc-700 text-xs text-white rounded-lg px-2 py-1.5 text-right font-mono disabled:opacity-50"
-                  title={t('Base mines per player')}
+                  title={t('First day nuclear strikes may be launched')}
                 />
-                <span className="text-[10px] text-zinc-500">{t('mines, +1 every')}</span>
-                <input
-                  type="number"
-                  min="1"
-                  max="999"
-                  step="1"
-                  value={shownMineLimitIncreaseDays}
-                  disabled={isProcessing}
-                  onChange={(e) => {
-                    const next = Math.max(1, parseInt(e.target.value, 10) || 1);
-                    if (isStagingNextGame) setStartMineLimitIncreaseDays(next);
-                    else setActiveMineLimitIncreaseDays(next);
-                  }}
-                  className="w-16 bg-zinc-950 border border-zinc-700 text-xs text-white rounded-lg px-2 py-1.5 text-right font-mono disabled:opacity-50"
-                  title={t('Days between mine limit increases')}
-                />
-                <span className="text-[10px] text-zinc-500">{t('days')}</span>
-                {!isStagingNextGame && mineRulesChanged && (
+                {!isStagingNextGame && nukeUnlockDayChanged && (
                   <button
                     type="button"
                     disabled={isProcessing}
-                    onClick={() =>
-                      onUpdateMineRules(activeMineLimit, activeMineLimitIncreaseDays)
-                    }
+                    onClick={() => onUpdateNukeUnlockDay(activeNukeUnlockDay)}
                     className="px-2 py-1.5 bg-amber-500 hover:bg-amber-400 text-zinc-950 text-[11px] font-bold rounded-lg disabled:opacity-50"
                   >
                     {t('Save')}
@@ -598,43 +592,28 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <div className="text-[11px] font-bold text-zinc-200">{t('Assassination Cost')}</div>
-                <div className="text-[10px] text-zinc-500">
-                  {isStagingNextGame
-                    ? t('Points for 1 guaranteed damage with unlimited range. 0 disables it.')
-                    : t('Editable mid-game. 0 disables assassination.')}
-                </div>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <input
-                  type="number"
-                  min="0"
-                  max="99"
-                  step="1"
-                  value={shownAssassinationCost}
-                  disabled={isProcessing}
-                  onChange={(e) => {
-                    const next = Math.max(0, parseInt(e.target.value, 10) || 0);
-                    if (isStagingNextGame) setStartAssassinationCost(next);
-                    else setActiveAssassinationCost(next);
-                  }}
-                  className="w-16 bg-zinc-950 border border-zinc-700 text-xs text-white rounded-lg px-2 py-1.5 text-right font-mono disabled:opacity-50"
-                  title={t('Assassination cost in points (0 = disabled)')}
-                />
-                <span className="text-[10px] text-zinc-500">{t('pts')}</span>
-                {!isStagingNextGame && assassinationCostChanged && (
-                  <button
-                    type="button"
-                    disabled={isProcessing}
-                    onClick={() => onUpdateAssassinationCost(activeAssassinationCost)}
-                    className="px-2 py-1.5 bg-amber-500 hover:bg-amber-400 text-zinc-950 text-[11px] font-bold rounded-lg disabled:opacity-50"
+            <div>
+              <div className="text-[11px] font-bold text-zinc-200 mb-1">{t('Action Modes')}</div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {ALL_ACTION_MODE_KEYS.map((modeKey) => (
+                  <label
+                    key={modeKey}
+                    className="flex items-center gap-2 text-[11px] text-zinc-300 bg-zinc-900/70 border border-zinc-800 rounded-lg px-2 py-1.5 cursor-pointer"
                   >
-                    {t('Save')}
-                  </button>
-                )}
+                    <input
+                      type="checkbox"
+                      checked={shownActionModes[modeKey]}
+                      disabled={isProcessing}
+                      onChange={() => handleActionModeToggle(modeKey)}
+                      className="accent-amber-500"
+                    />
+                    <span>{t(ACTION_MODE_LABELS[modeKey])}</span>
+                  </label>
+                ))}
               </div>
+              <p className="text-[10px] text-zinc-500 mt-1">
+                {t('Disabling a mode blocks both planning and resolution. Already-planned actions using that mode are cancelled.')}
+              </p>
             </div>
 
             <div>
@@ -662,31 +641,99 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </div>
           </div>
 
+          {isStagingNextGame && (
+            <div className="bg-zinc-950/60 border border-zinc-800 rounded-xl p-3 flex flex-col gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-[11px] font-bold text-zinc-200">
+                    {t('Participating Operatives ({count})', { count: startParticipantIds.length })}
+                  </div>
+                  <div className="text-[10px] text-zinc-500">
+                    {t('Only selected operatives will spawn in the next game.')}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isProcessing}
+                    onClick={() => setStartParticipantIds(allPlayers.map((p) => p.id))}
+                    className="px-2 py-1 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[10px] font-bold rounded disabled:opacity-40"
+                  >
+                    {t('Select All')}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isProcessing}
+                    onClick={() => setStartParticipantIds([])}
+                    className="px-2 py-1 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[10px] font-bold rounded disabled:opacity-40"
+                  >
+                    {t('Clear All')}
+                  </button>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-40 overflow-y-auto scrollbar-thin">
+                {allPlayers.map((p) => (
+                  <label
+                    key={p.id}
+                    className="flex items-center gap-2 text-[11px] text-zinc-300 bg-zinc-900/70 border border-zinc-800 rounded-lg px-2 py-1.5 cursor-pointer"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={startParticipantIds.includes(p.id)}
+                      disabled={isProcessing}
+                      onChange={() =>
+                        setStartParticipantIds((prev) =>
+                          prev.includes(p.id)
+                            ? prev.filter((id) => id !== p.id)
+                            : [...prev, p.id]
+                        )
+                      }
+                      className="accent-amber-500"
+                    />
+                    <span className="truncate">{p.username}</span>
+                    {p.isAdmin && <span className="text-[9px] text-amber-400">[ADMIN]</span>}
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {startErrorMsg && (
+            <div className="text-xs text-red-400 bg-red-950/60 p-2 rounded-lg border border-red-800">
+              {startErrorMsg}
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center gap-2">
             {/* Start Game Button (if unstarted or game over) */}
             {(isUnstarted || isGameOver) && (
               <button
                 disabled={isProcessing}
-                onClick={() =>
+                onClick={() => {
+                  if (startParticipantIds.length === 0) {
+                    setStartErrorMsg(t('Select at least one operative before launching.'));
+                    return;
+                  }
+                  setStartErrorMsg(null);
                   onStartGame({
                     mapSize: startMapSize,
                     playerHealth: startPlayerHealth,
                     rewardPool: startRewardPool,
                     enabledBuildings: startBuildings,
-                    mineLimit: startMineLimit,
-                    mineLimitIncreaseDays: startMineLimitIncreaseDays,
-                    assassinationCost: startAssassinationCost,
-                  })
-                }
+                    enabledActionModes: startActionModes,
+                    nukeUnlockDay: startNukeUnlockDay,
+                    participantIds: startParticipantIds,
+                  });
+                }}
                 className="min-h-11 px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-zinc-950 font-bold text-xs uppercase tracking-wider rounded-lg flex items-center gap-1.5 disabled:opacity-40"
               >
                 <Play className="w-4 h-4 fill-zinc-950" />
                 {isProcessing
                   ? t('Starting...')
-                  : allPlayers.length === 1
+                  : startParticipantIds.length === 1
                     ? t('Launch Game (Spawn 1 Operative)')
                     : t('Launch Game (Spawn {count} Operatives)', {
-                        count: allPlayers.length,
+                        count: startParticipantIds.length,
                       })}
               </button>
             )}

@@ -16,13 +16,13 @@ import {
 } from '../src/types/game';
 import {
   ALL_BUILDING_TYPES,
+  ALL_ACTION_MODE_KEYS,
   DEFAULT_MAP_SIZE,
   DEFAULT_PLAYER_HEALTH,
   DEFAULT_REWARD_POOL,
-  DEFAULT_MINE_LIMIT,
-  DEFAULT_MINE_LIMIT_INCREASE_DAYS,
-  DEFAULT_ASSASSINATION_COST,
-  createDefaultBuildingConfig
+  DEFAULT_NUKE_UNLOCK_DAY,
+  createDefaultBuildingConfig,
+  createDefaultActionModes
 } from '../src/game/rules';
 
 export const DB_DIR = path.resolve(process.cwd(), 'database');
@@ -55,9 +55,8 @@ class GameDatabase {
         player_health INTEGER NOT NULL DEFAULT 3,
         reward_pool INTEGER NOT NULL DEFAULT ${DEFAULT_REWARD_POOL},
         enabled_buildings TEXT,
-        mine_limit INTEGER NOT NULL DEFAULT ${DEFAULT_MINE_LIMIT},
-        mine_limit_increase_days INTEGER NOT NULL DEFAULT ${DEFAULT_MINE_LIMIT_INCREASE_DAYS},
-        assassination_cost INTEGER NOT NULL DEFAULT ${DEFAULT_ASSASSINATION_COST},
+        enabled_action_modes TEXT,
+        nuke_unlock_day INTEGER NOT NULL DEFAULT ${DEFAULT_NUKE_UNLOCK_DAY},
         revision INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL
       );
@@ -68,20 +67,11 @@ class GameDatabase {
     this.ensureColumn('games', 'player_health', 'INTEGER NOT NULL DEFAULT 3');
     this.ensureColumn('games', 'reward_pool', `INTEGER NOT NULL DEFAULT ${DEFAULT_REWARD_POOL}`);
     this.ensureColumn('games', 'enabled_buildings', 'TEXT');
+    this.ensureColumn('games', 'enabled_action_modes', 'TEXT');
     this.ensureColumn(
       'games',
-      'mine_limit',
-      `INTEGER NOT NULL DEFAULT ${DEFAULT_MINE_LIMIT}`
-    );
-    this.ensureColumn(
-      'games',
-      'mine_limit_increase_days',
-      `INTEGER NOT NULL DEFAULT ${DEFAULT_MINE_LIMIT_INCREASE_DAYS}`
-    );
-    this.ensureColumn(
-      'games',
-      'assassination_cost',
-      `INTEGER NOT NULL DEFAULT ${DEFAULT_ASSASSINATION_COST}`
+      'nuke_unlock_day',
+      `INTEGER NOT NULL DEFAULT ${DEFAULT_NUKE_UNLOCK_DAY}`
     );
     this.ensureColumn('games', 'revision', 'INTEGER NOT NULL DEFAULT 0');
 
@@ -204,13 +194,44 @@ class GameDatabase {
     return { config, changed };
   }
 
+  private normalizeActionModeConfig(raw: string | null): {
+    config: ReturnType<typeof createDefaultActionModes>;
+    changed: boolean;
+  } {
+    if (raw === null || raw === undefined) {
+      return { config: createDefaultActionModes(), changed: true };
+    }
+
+    let parsed: Record<string, unknown> = {};
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = {};
+    }
+
+    const config = createDefaultActionModes();
+    let changed = false;
+    for (const key of ALL_ACTION_MODE_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(parsed, key)) {
+        config[key] = parsed[key] === true;
+      } else {
+        changed = true;
+      }
+    }
+    return { config, changed };
+  }
+
   private mapGameRow(row: any): GameRecord {
     const { config, changed } = this.normalizeBuildingConfig(row.enabled_buildings);
-    if (changed) {
+    const {
+      config: actionModes,
+      changed: actionModesChanged,
+    } = this.normalizeActionModeConfig(row.enabled_action_modes);
+    if (changed || actionModesChanged) {
       const stmt = this.db.prepare(
-        'UPDATE games SET enabled_buildings = ?, revision = revision + 1 WHERE id = ?'
+        'UPDATE games SET enabled_buildings = ?, enabled_action_modes = ?, revision = revision + 1 WHERE id = ?'
       );
-      stmt.run(JSON.stringify(config), row.id);
+      stmt.run(JSON.stringify(config), JSON.stringify(actionModes), row.id);
       row.revision = Number(row.revision) + 1;
     }
 
@@ -227,15 +248,10 @@ class GameDatabase {
       playerHealth: Number(row.player_health) || DEFAULT_PLAYER_HEALTH,
       rewardPool: Number(row.reward_pool) || 0,
       enabledBuildings: config,
-      mineLimit: Number.isFinite(Number(row.mine_limit))
-        ? Math.max(0, Number(row.mine_limit))
-        : DEFAULT_MINE_LIMIT,
-      mineLimitIncreaseDays: Number.isFinite(Number(row.mine_limit_increase_days))
-        ? Math.max(1, Number(row.mine_limit_increase_days))
-        : DEFAULT_MINE_LIMIT_INCREASE_DAYS,
-      assassinationCost: Number.isFinite(Number(row.assassination_cost))
-        ? Math.max(0, Number(row.assassination_cost))
-        : DEFAULT_ASSASSINATION_COST,
+      enabledActionModes: actionModes,
+      nukeUnlockDay: Number.isFinite(Number(row.nuke_unlock_day))
+        ? Math.max(1, Number(row.nuke_unlock_day))
+        : DEFAULT_NUKE_UNLOCK_DAY,
     };
   }
 
@@ -258,8 +274,8 @@ class GameDatabase {
 
   createGame(game: GameRecord) {
     const stmt = this.db.prepare(`
-      INSERT INTO games (id, current_day, phase, phase_started_at, phase_ends_at, locked, end_reason, map_size, player_health, reward_pool, enabled_buildings, mine_limit, mine_limit_increase_days, assassination_cost, revision, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO games (id, current_day, phase, phase_started_at, phase_ends_at, locked, end_reason, map_size, player_health, reward_pool, enabled_buildings, enabled_action_modes, nuke_unlock_day, revision, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     stmt.run(
       game.id,
@@ -273,9 +289,8 @@ class GameDatabase {
       game.playerHealth,
       game.rewardPool,
       JSON.stringify(game.enabledBuildings),
-      game.mineLimit,
-      game.mineLimitIncreaseDays,
-      game.assassinationCost,
+      JSON.stringify(game.enabledActionModes),
+      game.nukeUnlockDay,
       game.revision,
       new Date().toISOString()
     );
@@ -294,9 +309,8 @@ class GameDatabase {
         player_health = ?,
         reward_pool = ?,
         enabled_buildings = ?,
-        mine_limit = ?,
-        mine_limit_increase_days = ?,
-        assassination_cost = ?,
+        enabled_action_modes = ?,
+        nuke_unlock_day = ?,
         revision = revision + 1
       WHERE id = ?
     `);
@@ -311,9 +325,8 @@ class GameDatabase {
       game.playerHealth,
       game.rewardPool,
       JSON.stringify(game.enabledBuildings),
-      game.mineLimit,
-      game.mineLimitIncreaseDays,
-      game.assassinationCost,
+      JSON.stringify(game.enabledActionModes),
+      game.nukeUnlockDay,
       game.id
     );
   }

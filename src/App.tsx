@@ -4,13 +4,14 @@ import {
   GameStateData,
   Player,
   ActionData,
+  ActionModeKey,
   ActionType,
   GameEngineEvent,
   Building,
 } from './types/game';
 import { Header } from './components/Header';
 import { DaySelector } from './components/DaySelector';
-import { GridMap } from './components/GridMap';
+import { GridMap, GridMapHandle, TileBounds } from './components/GridMap';
 import { ActionPlanner, ActionConfig } from './components/ActionPlanner';
 import { PlayerRoster } from './components/PlayerRoster';
 import { AdminPanel } from './components/AdminPanel';
@@ -20,15 +21,15 @@ import { triggerVictoryConfetti } from './utils/visualEffects';
 import {
   GAME_RULES,
   DEFAULT_MAP_SIZE,
+  DEFAULT_NUKE_UNLOCK_DAY,
   DEFAULT_PLAYER_HEALTH,
-  DEFAULT_MINE_LIMIT,
-  DEFAULT_MINE_LIMIT_INCREASE_DAYS,
-  DEFAULT_ASSASSINATION_COST,
+  createDefaultActionModes,
   createDefaultBuildingConfig,
+  getActionMode,
+  getActionModeKey,
   getActionPriorityGroup,
-  getMineLimitForDay,
-  getNextMineLimitIncreaseDay,
   isSquareInPlayerRange,
+  isTileNukeBlocked,
 } from './game/rules';
 import { Clock, History, ArrowRight, Swords, Users, AlertTriangle } from 'lucide-react';
 import { useIsMobile } from './utils/useIsMobile';
@@ -43,6 +44,64 @@ function getHighestVisibleDay(game: GameRecord | null): number {
   if (!game || game.currentDay <= 0) return 0;
   if (game.phase === 'closed') return Math.max(1, game.currentDay - 1);
   return game.currentDay;
+}
+
+function isActionPlannable(
+  action: ActionData,
+  game: GameRecord,
+  state: GameStateData | null
+): boolean {
+  const modeKey = getActionModeKey(action.actionType, getActionMode(action));
+  if (modeKey && !game.enabledActionModes[modeKey]) return false;
+  if (action.actionType === 'build') {
+    return Boolean(action.buildingType && game.enabledBuildings[action.buildingType]);
+  }
+  if (action.actionType === 'claim_bank') return game.enabledBuildings.bank;
+  if (action.actionType === 'launch_nuke') {
+    if (!game.enabledBuildings.silo || game.currentDay < game.nukeUnlockDay) return false;
+    if (state && action.x !== undefined && action.y !== undefined) {
+      return !isTileNukeBlocked(state.buildings, action.x, action.y);
+    }
+    return true;
+  }
+  return true;
+}
+
+function getReplayFocusBounds(
+  events: GameEngineEvent[],
+  mapSize: number
+): TileBounds | null {
+  const wholeMap: TileBounds = { minX: 1, minY: 1, maxX: mapSize, maxY: mapSize };
+  if (events.some((evt) => evt.type === 'nuke_launch')) return wholeMap;
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  const include = (x: number, y: number) => {
+    minX = Math.min(minX, x);
+    minY = Math.min(minY, y);
+    maxX = Math.max(maxX, x);
+    maxY = Math.max(maxY, y);
+  };
+
+  for (const evt of events) {
+    const hasFrom = evt.fromX !== undefined && evt.fromY !== undefined;
+    const hasTo = evt.toX !== undefined && evt.toY !== undefined;
+    if (
+      hasFrom &&
+      hasTo &&
+      (evt.type === 'attack' || evt.type === 'send_points') &&
+      !isSquareInPlayerRange(evt.fromX!, evt.fromY!, evt.toX!, evt.toY!, mapSize)
+    ) {
+      return wholeMap;
+    }
+    if (hasFrom) include(evt.fromX!, evt.fromY!);
+    if (hasTo) include(evt.toX!, evt.toY!);
+  }
+
+  if (minX === Infinity) return null;
+  return { minX, minY, maxX, maxY };
 }
 
 export default function App() {
@@ -83,7 +142,7 @@ export default function App() {
     allowPartial: true,
     buildingType: 'outpost',
     targetPlayerId: '',
-    assassinationTargetId: '',
+    mode: 'ranged',
   });
   const [flashTile, setFlashTile] = useState<{
     x: number;
@@ -99,6 +158,7 @@ export default function App() {
   const expiryPendingRef = useRef<boolean>(false);
   const expiryRetriesRef = useRef<number>(0);
   const headerRef = useRef<HTMLDivElement>(null);
+  const gridMapRef = useRef<GridMapHandle>(null);
   const [headerHeight, setHeaderHeight] = useState<number>(0);
 
   // Animation Playback States
@@ -114,6 +174,7 @@ export default function App() {
   const [fullReplayEndDay, setFullReplayEndDay] = useState<number | null>(null);
   const [activeFx, setActiveFx] = useState<any | null>(null);
   const [isAnimating, setIsAnimating] = useState<boolean>(false);
+  const [isReplayStaging, setIsReplayStaging] = useState<boolean>(false);
 
   // Closed-phase inspection (timer screen is the default during closed phase)
   const [isInspectingClosedPhase, setIsInspectingClosedPhase] = useState<boolean>(false);
@@ -327,6 +388,23 @@ export default function App() {
     }
   }, [player, game?.currentDay, viewingDay]);
 
+  useEffect(() => {
+    if (!game) return;
+    const next = plannedActions.filter((act) => isActionPlannable(act, game, currentState));
+    if (next.length !== plannedActions.length) {
+      setPlannedActions(next);
+      setSavedActionsJson(canonicalActionsJson(next));
+    }
+  }, [
+    game?.id,
+    game?.revision,
+    game?.currentDay,
+    JSON.stringify(game?.enabledBuildings),
+    JSON.stringify(game?.enabledActionModes),
+    game?.nukeUnlockDay,
+    JSON.stringify(currentState?.buildings),
+  ]);
+
   // Any day change starts a fresh planning selection.
   useEffect(() => {
     setSelectedActionType(null);
@@ -407,29 +485,35 @@ export default function App() {
   const activePlayer = useMemo<Player | null>(() => {
     if (!player) return null;
     const snap = currentState?.players?.[player.id];
-    return snap ? { ...player, ...snap } : player;
-  }, [player, currentState]);
+    if (snap) return { ...player, ...snap };
+    if (
+      game &&
+      game.currentDay > 0 &&
+      game.endReason !== 'waiting_to_start' &&
+      loadedStateDay === viewingDay
+    ) {
+      return { ...player, health: 0, points: 0, x: 0, y: 0, isAlive: false, peaceVote: 'no' };
+    }
+    return player;
+  }, [player, currentState, game, loadedStateDay, viewingDay]);
+
+  const visiblePlayers = useMemo<Player[]>(() => {
+    if (!currentState) return allPlayers;
+    const participantIds = new Set(Object.keys(currentState.players));
+    return allPlayers.filter((p) => participantIds.has(p.id));
+  }, [allPlayers, currentState]);
 
   const rosterPlayers = useMemo<Player[]>(() => {
-    if (!currentState) return allPlayers;
-    return allPlayers.map((p) => {
+    if (!currentState) return visiblePlayers;
+    return visiblePlayers.map((p) => {
       const snap = currentState.players[p.id];
       return snap ? { ...p, ...snap } : p;
     });
-  }, [allPlayers, currentState]);
+  }, [visiblePlayers, currentState]);
 
   const mapSize = game?.mapSize ?? DEFAULT_MAP_SIZE;
   const maxHealth = game?.playerHealth ?? DEFAULT_PLAYER_HEALTH;
-  const mineLimit = getMineLimitForDay(
-    game?.mineLimit ?? DEFAULT_MINE_LIMIT,
-    viewingDay,
-    game?.mineLimitIncreaseDays ?? DEFAULT_MINE_LIMIT_INCREASE_DAYS
-  );
-  const nextMineLimitDay = getNextMineLimitIncreaseDay(
-    viewingDay,
-    game?.mineLimitIncreaseDays ?? DEFAULT_MINE_LIMIT_INCREASE_DAYS
-  );
-  const minesPlaced = currentState?.minesPlaced?.[activePlayer?.id ?? ''] ?? 0;
+  const nukeUnlockDay = game?.nukeUnlockDay ?? DEFAULT_NUKE_UNLOCK_DAY;
 
   // Compute Ghost Operative Position based on queued movement actions
   const ghostPosition = useMemo(() => {
@@ -484,6 +568,10 @@ export default function App() {
   }, [isViewingHistoricalDay]);
 
   const activeActionType = canPlanActions ? selectedActionType : null;
+  const activeActionMode =
+    activeActionType === 'attack' || activeActionType === 'send_points'
+      ? actionConfig.mode
+      : null;
   const showActionRange = canPlanActions && activeActionType !== null;
   const effectiveGhostPosition = showActionRange ? ghostPosition : null;
 
@@ -632,7 +720,37 @@ export default function App() {
     }
   };
 
+  const handleGiveUp = async () => {
+    if (
+      !player ||
+      !game ||
+      !player.isAlive ||
+      game.currentDay === 0 ||
+      game.phase !== 'open' ||
+      viewingDay !== game.currentDay
+    ) {
+      return;
+    }
+    try {
+      const res = await fetch('/api/game/give-up', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.error || t('Failed to give up'));
+        return;
+      }
+      gameVersionRef.current = '';
+      setPlannedActions([]);
+      setSavedActionsJson('[]');
+      await loadMe();
+      await loadGameCurrent();
+      await loadGameState(viewingDay);
+    } catch (err: any) {
+      alert(err.message || t('Failed to give up'));
+    }
+  };
+
   const queueAction = (act: ActionData) => {
+    if (!game || !isActionPlannable(act, game, currentState)) return;
     setPlannedActions((prev) => [...prev, act]);
     setSaveSuccess(false);
   };
@@ -707,13 +825,14 @@ export default function App() {
     }
 
     if (selectedActionType === 'attack') {
-      if (!inRange) {
+      if (actionConfig.mode === 'ranged' && !inRange) {
         flashTileAt(x, y, 'invalid');
         return;
       }
       setSelectedTile({ x, y });
       queueAction({
         actionType: 'attack',
+        mode: actionConfig.mode,
         x,
         y,
         amount: actionConfig.amount,
@@ -727,16 +846,6 @@ export default function App() {
       if (!inCurrentRange || !game?.enabledBuildings[actionConfig.buildingType]) {
         flashTileAt(x, y, 'invalid');
         return;
-      }
-
-      if (actionConfig.buildingType === 'mine') {
-        const plannedMines = plannedActions.filter(
-          (act) => act.actionType === 'build' && act.buildingType === 'mine'
-        ).length;
-        if (minesPlaced + plannedMines >= mineLimit) {
-          flashTileAt(x, y, 'invalid');
-          return;
-        }
       }
 
       const ownBank = game?.enabledBuildings.bank
@@ -772,7 +881,7 @@ export default function App() {
     }
 
     if (selectedActionType === 'send_points') {
-      if (!inCurrentRange) {
+      if (actionConfig.mode === 'ranged' && !inCurrentRange) {
         flashTileAt(x, y, 'invalid');
         return;
       }
@@ -787,6 +896,7 @@ export default function App() {
       setActionConfig((cfg) => ({ ...cfg, targetPlayerId: target.id }));
       queueAction({
         actionType: 'send_points',
+        mode: actionConfig.mode,
         targetPlayerId: target.id,
         amount: actionConfig.amount,
         allowPartial: actionConfig.allowPartial,
@@ -806,7 +916,11 @@ export default function App() {
               !b.isSpent
           )
         : undefined;
-      if (!silo) {
+      if (
+        !silo ||
+        game.currentDay < nukeUnlockDay ||
+        isTileNukeBlocked(dayBuildings, x, y)
+      ) {
         flashTileAt(x, y, 'invalid');
         return;
       }
@@ -867,6 +981,7 @@ export default function App() {
     if (!game || fromDay < 1 || nextDay <= fromDay) return false;
 
     if (!options.fullReplay) {
+      setIsReplayStaging(false);
       setSelectedActionType(null);
       setSelectedTile(null);
       setSaveSuccess(false);
@@ -921,6 +1036,10 @@ export default function App() {
       setPlaybackAutoPlay(Boolean(options.autoPlay));
       setPlaybackEvents(events);
       setPlaybackTargetDay(nextDay);
+      if (!options.fullReplay) {
+        const focusBounds = getReplayFocusBounds(events, mapSize);
+        if (focusBounds) gridMapRef.current?.focusOnArea(focusBounds, { paddingTiles: 2 });
+      }
       return true;
     } catch (err) {
       console.error('Error fetching progress state:', err);
@@ -933,6 +1052,7 @@ export default function App() {
       setPlaybackAutoPlay(false);
       setActiveFx(null);
       setIsAnimating(false);
+      setIsReplayStaging(false);
       loadGameCurrent();
       return false;
     }
@@ -961,6 +1081,7 @@ export default function App() {
     }
 
     setFullReplayEndDay(finalDay);
+    setIsReplayStaging(true);
     setViewingDay(1);
     setSelectedActionType(null);
     setSelectedTile(null);
@@ -970,7 +1091,15 @@ export default function App() {
       autoPlay: true,
       fullReplay: true,
     });
-    if (!started) setFullReplayEndDay(null);
+    if (!started) {
+      setFullReplayEndDay(null);
+      setIsReplayStaging(false);
+    }
+  };
+
+  const handleStartStagedReplay = () => {
+    if (!isReplayStaging) return;
+    setIsReplayStaging(false);
   };
 
   const handleAnimationStep = (evt: GameEngineEvent | null, index: number) => {
@@ -1015,6 +1144,7 @@ export default function App() {
         setPlaybackAutoPlay(false);
         setFullReplayEndDay(null);
         setIsAnimating(false);
+        setIsReplayStaging(false);
       }
       return;
     }
@@ -1027,6 +1157,7 @@ export default function App() {
     setPlaybackEventIndex(-1);
     setPlaybackAutoPlay(false);
     setFullReplayEndDay(null);
+    setIsReplayStaging(false);
     setActiveFx(null);
     setSelectedActionType(null);
     setSelectedTile(null);
@@ -1038,9 +1169,9 @@ export default function App() {
     playerHealth: number;
     rewardPool: number;
     enabledBuildings: Record<string, boolean>;
-    mineLimit: number;
-    mineLimitIncreaseDays: number;
-    assassinationCost: number;
+    enabledActionModes: Record<ActionModeKey, boolean>;
+    nukeUnlockDay: number;
+    participantIds: string[];
   }) => {
     setIsProcessingRound(true);
     try {
@@ -1108,46 +1239,43 @@ export default function App() {
     }
   };
 
-  const handleAdminUpdateMineRules = async (
-    mineLimit: number,
-    mineLimitIncreaseDays: number
-  ) => {
+  const handleAdminToggleActionMode = async (modeKey: ActionModeKey, enabled: boolean) => {
     setIsProcessingRound(true);
     try {
-      const res = await fetch('/api/admin/game/mine-rules', {
+      const res = await fetch('/api/admin/game/action-modes', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mineLimit, mineLimitIncreaseDays }),
+        body: JSON.stringify({ modeKey, enabled }),
       });
       const data = await res.json();
       if (res.ok && data.game) {
         setGame(data.game);
       } else {
-        alert(data.error || t('Failed to update mine rules'));
+        alert(data.error || t('Failed to update action mode'));
       }
     } catch (err: any) {
-      alert(err.message || t('Error updating mine rules'));
+      alert(err.message || t('Error updating action mode'));
     } finally {
       setIsProcessingRound(false);
     }
   };
 
-  const handleAdminUpdateAssassinationCost = async (assassinationCost: number) => {
+  const handleAdminUpdateNukeUnlockDay = async (nukeUnlockDay: number) => {
     setIsProcessingRound(true);
     try {
-      const res = await fetch('/api/admin/game/assassination-cost', {
+      const res = await fetch('/api/admin/game/nuke-unlock-day', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ assassinationCost }),
+        body: JSON.stringify({ nukeUnlockDay }),
       });
       const data = await res.json();
       if (res.ok && data.game) {
         setGame(data.game);
       } else {
-        alert(data.error || t('Failed to update assassination cost'));
+        alert(data.error || t('Failed to update nuke unlock day'));
       }
     } catch (err: any) {
-      alert(err.message || t('Error updating assassination cost'));
+      alert(err.message || t('Error updating nuke unlock day'));
     } finally {
       setIsProcessingRound(false);
     }
@@ -1231,9 +1359,13 @@ export default function App() {
       {/* 1. Full-Screen Background Grid (Always present, acts as the primary background window) */}
       <div className="absolute inset-0 z-0 flex items-center justify-center">
         <GridMap
+          ref={gridMapRef}
           state={currentState}
           currentPlayer={activePlayer}
           selectedActionType={activeActionType}
+          selectedActionMode={activeActionMode}
+          nukeUnlockDay={nukeUnlockDay}
+          currentDay={game?.currentDay ?? 0}
           onTileClick={handleTileClick}
           onSelectSilo={handleSelectNukeSilo}
           selectedNukeSiloId={selectedNukeSiloId}
@@ -1335,7 +1467,7 @@ export default function App() {
                   {t('Battlefield Staging — Game Waiting to Start')}
                 </h3>
                 <p className="text-[11px] text-zinc-400">
-                  {t('{count} operative(s) registered. All players will spawn when the game is launched for Day 1.', {
+                  {t('{count} operative(s) registered. Participants are selected in the Admin Console before Day 1 launches.', {
                     count: allPlayers.length,
                   })}
                 </p>
@@ -1384,13 +1516,17 @@ export default function App() {
         }`}
       >
         {/* Top Header Bar */}
-        <div ref={headerRef} className="pointer-events-auto">
+        <div
+          ref={headerRef}
+          className={isAnimating ? 'pointer-events-none' : 'pointer-events-auto'}
+        >
           <Header
             game={game}
             secondsRemaining={secondsRemaining}
             viewingDay={viewingDay}
             player={activePlayer}
             onTogglePeaceVote={handleTogglePeaceVote}
+            onGiveUp={handleGiveUp}
             onOpenAdmin={() => setIsAdminOpen(true)}
             onOpenLogin={() => setIsLoginOpen(true)}
             onLogout={handleLogout}
@@ -1401,7 +1537,11 @@ export default function App() {
         {!isMobile && !showClosedPhaseOverlay && (
           <div className="w-full flex-1 flex justify-between items-end p-6 pointer-events-none">
             {/* Bottom-Left: Floating Action Deck (only in active match) */}
-            <div className="pointer-events-auto max-w-md w-full">
+            <div
+              className={`max-w-md w-full ${
+                isAnimating ? 'pointer-events-none' : 'pointer-events-auto'
+              }`}
+            >
               {!isUnstarted ? (
                 isViewingHistoricalDay ? (
                   <div className="bg-zinc-950/80 backdrop-blur-md border border-zinc-800 rounded-2xl p-4 text-xs text-zinc-400">
@@ -1439,12 +1579,12 @@ export default function App() {
                   saveSuccess={saveSuccess}
                   ghostPosition={effectiveGhostPosition}
                   enabledBuildings={game?.enabledBuildings ?? createDefaultBuildingConfig()}
+                  enabledActionModes={game?.enabledActionModes ?? createDefaultActionModes()}
+                  maxHealth={maxHealth}
                   mapSize={mapSize}
                   selectedNukeSiloId={selectedNukeSiloId}
-                  mineLimit={mineLimit}
-                  minesPlaced={minesPlaced}
-                  nextMineLimitDay={nextMineLimitDay}
-                  assassinationCost={game?.assassinationCost ?? DEFAULT_ASSASSINATION_COST}
+                  nukeUnlockDay={nukeUnlockDay}
+                  currentDay={game?.currentDay ?? 0}
                 />
                 )
               ) : (
@@ -1457,7 +1597,11 @@ export default function App() {
 
             {/* Bottom-Center: Floating Timeline Scrubber */}
             {!isUnstarted && (
-              <div className="pointer-events-auto max-w-2xl w-full mb-1">
+              <div
+                className={`max-w-2xl w-full mb-1 ${
+                  isAnimating ? 'pointer-events-none' : 'pointer-events-auto'
+                }`}
+              >
                 <DaySelector
                   currentDay={game?.currentDay || 1}
                   viewingDay={viewingDay}
@@ -1475,9 +1619,13 @@ export default function App() {
             )}
 
             {/* Top-Right: Floating Operatives Roster */}
-            <div className="pointer-events-auto max-w-xs w-full self-start">
+            <div
+              className={`max-w-xs w-full self-start ${
+                isAnimating ? 'pointer-events-none' : 'pointer-events-auto'
+              }`}
+            >
               <PlayerRoster
-                allPlayers={allPlayers}
+                allPlayers={rosterPlayers}
                 state={currentState}
                 currentPlayerId={player?.id}
                 inspectedPlayerId={hoveredPlayerId}
@@ -1534,13 +1682,12 @@ export default function App() {
                   saveSuccess={saveSuccess}
                   ghostPosition={effectiveGhostPosition}
                   enabledBuildings={game?.enabledBuildings ?? createDefaultBuildingConfig()}
+                  enabledActionModes={game?.enabledActionModes ?? createDefaultActionModes()}
                   maxHealth={maxHealth}
                   mapSize={mapSize}
                   selectedNukeSiloId={selectedNukeSiloId}
-                  mineLimit={mineLimit}
-                  minesPlaced={minesPlaced}
-                  nextMineLimitDay={nextMineLimitDay}
-                  assassinationCost={game?.assassinationCost ?? DEFAULT_ASSASSINATION_COST}
+                  nukeUnlockDay={nukeUnlockDay}
+                  currentDay={game?.currentDay ?? 0}
                 />
               )
             ) : (
@@ -1552,7 +1699,7 @@ export default function App() {
 
           {mobileSheet === 'roster' && (
             <PlayerRoster
-              allPlayers={allPlayers}
+              allPlayers={rosterPlayers}
               state={currentState}
               currentPlayerId={player?.id}
               inspectedPlayerId={hoveredPlayerId}
@@ -1623,6 +1770,8 @@ export default function App() {
           fromDay={viewingDay}
           toDay={playbackTargetDay}
           autoPlay={playbackAutoPlay}
+          isStaging={isReplayStaging}
+          onStartStaged={handleStartStagedReplay}
           onEventStep={handleAnimationStep}
           onComplete={handleCompleteAnimation}
         />
@@ -1639,9 +1788,9 @@ export default function App() {
         onResetGame={handleAdminResetGame}
         onStartGame={handleAdminStartGame}
         onToggleBuilding={handleAdminToggleBuilding}
+        onToggleActionMode={handleAdminToggleActionMode}
         onUpdateRewardPool={handleAdminUpdateRewardPool}
-        onUpdateMineRules={handleAdminUpdateMineRules}
-        onUpdateAssassinationCost={handleAdminUpdateAssassinationCost}
+        onUpdateNukeUnlockDay={handleAdminUpdateNukeUnlockDay}
         onEndGameWorldPeace={handleAdminEndGameWorldPeace}
         isProcessing={isProcessingRound}
       />

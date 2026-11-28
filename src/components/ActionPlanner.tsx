@@ -18,18 +18,29 @@ import {
   ChevronUp,
   Footprints,
   HelpCircle,
-  Crosshair,
+  Shield,
 } from 'lucide-react';
-import { ActionData, ActionType, BuildingType, Player, Building } from '../types/game';
 import {
+  ActionData,
+  ActionMode,
+  ActionModeKey,
+  ActionType,
+  BuildingType,
+  Player,
+  Building,
+} from '../types/game';
+import {
+  ACTION_MODE_LABELS,
   GAME_RULES,
   DEFAULT_MAP_SIZE,
   DEFAULT_PLAYER_HEALTH,
-  DEFAULT_MINE_LIMIT,
-  DEFAULT_ASSASSINATION_COST,
-  ASSASSINATION_DAMAGE,
+  createDefaultActionModes,
+  getActionMode,
+  getActionModeKey,
   getActionPriorityGroup,
   getFixedActionCost,
+  getVariableActionCost,
+  getVariableActionCostPerUnit,
   isSquareInPlayerRange,
 } from '../game/rules';
 import { useI18n } from '../i18n';
@@ -39,7 +50,7 @@ export interface ActionConfig {
   allowPartial: boolean;
   buildingType: BuildingType;
   targetPlayerId: string;
-  assassinationTargetId: string;
+  mode: ActionMode;
 }
 
 interface ActionPlannerProps {
@@ -60,13 +71,12 @@ interface ActionPlannerProps {
   saveSuccess: boolean;
   ghostPosition?: { x: number; y: number } | null;
   enabledBuildings: Record<BuildingType, boolean>;
+  enabledActionModes: Record<ActionModeKey, boolean>;
   maxHealth?: number;
   mapSize?: number;
   selectedNukeSiloId?: string | null;
-  mineLimit?: number;
-  minesPlaced?: number;
-  nextMineLimitDay?: number | null;
-  assassinationCost?: number;
+  nukeUnlockDay?: number;
+  currentDay?: number;
 }
 
 const ACTION_TABS: Array<{
@@ -81,7 +91,6 @@ const ACTION_TABS: Array<{
   { id: 'build', label: 'Build', icon: Hammer, cost: '1-2', group: 3 },
   { id: 'move', label: 'Move', icon: Move, cost: '1 pt', group: 4 },
   { id: 'attack', label: 'Attack', icon: Sword, cost: 'Var', group: 5 },
-  { id: 'assassinate', label: 'Assassin', icon: Crosshair, cost: 'Fixed', group: 5 },
 ];
 
 const GROUP_LABELS: Record<number, string> = {
@@ -131,6 +140,46 @@ const PartialExecutionToggle: React.FC<{
   );
 };
 
+const ActionModeToggle: React.FC<{
+  actionType: 'send_points' | 'attack';
+  mode: ActionMode;
+  onChange: (mode: ActionMode) => void;
+  enabledModes: Record<ActionModeKey, boolean>;
+}> = ({ actionType, mode, onChange, enabledModes }) => {
+  const { t } = useI18n();
+  const keys: ActionModeKey[] =
+    actionType === 'send_points'
+      ? ['transfer_ranged', 'transfer_out_of_range']
+      : ['attack_ranged', 'attack_out_of_range'];
+
+  return (
+    <div className="grid grid-cols-2 gap-1 bg-zinc-950 p-1 rounded-lg border border-zinc-800">
+      {keys.map((key) => {
+        const option: ActionMode = key.endsWith('ranged') ? 'ranged' : 'out_of_range';
+        const disabled = !enabledModes[key];
+        return (
+          <button
+            key={key}
+            type="button"
+            disabled={disabled}
+            title={
+              disabled ? t('{mode} is disabled in this game', { mode: t(ACTION_MODE_LABELS[key]) }) : ''
+            }
+            onClick={() => onChange(option)}
+            className={`px-2 py-1 rounded text-[10px] font-bold transition-colors ${
+              mode === option
+                ? 'bg-amber-500 text-zinc-950'
+                : 'text-zinc-300 hover:bg-zinc-800'
+            } disabled:opacity-40 disabled:cursor-not-allowed`}
+          >
+            {t(ACTION_MODE_LABELS[key])}
+          </button>
+        );
+      })}
+    </div>
+  );
+};
+
 export const ActionPlanner: React.FC<ActionPlannerProps> = ({
   player,
   allPlayers,
@@ -149,13 +198,12 @@ export const ActionPlanner: React.FC<ActionPlannerProps> = ({
   saveSuccess,
   ghostPosition,
   enabledBuildings,
+  enabledActionModes = createDefaultActionModes(),
   maxHealth = DEFAULT_PLAYER_HEALTH,
   mapSize = DEFAULT_MAP_SIZE,
   selectedNukeSiloId = null,
-  mineLimit = DEFAULT_MINE_LIMIT,
-  minesPlaced = 0,
-  nextMineLimitDay = null,
-  assassinationCost = DEFAULT_ASSASSINATION_COST,
+  nukeUnlockDay = 1,
+  currentDay = 1,
 }) => {
   const { t, language } = useI18n();
   const [isCollapsed, setIsCollapsed] = useState<boolean>(false);
@@ -174,35 +222,36 @@ export const ActionPlanner: React.FC<ActionPlannerProps> = ({
 
   if (!player) return null;
 
-  const { amount, allowPartial, buildingType, targetPlayerId, assassinationTargetId } =
-    actionConfig;
+  const { amount, allowPartial, buildingType, targetPlayerId, mode } = actionConfig;
 
-  // Calculate planned points spent
   let totalCost = 0;
   actions.forEach((act) => {
-    const fixed = getFixedActionCost(act.actionType, act.buildingType, assassinationCost);
+    const fixed = getFixedActionCost(act.actionType, act.buildingType);
     if (fixed !== null) {
       totalCost += fixed;
     } else {
-      totalCost += act.amount || 1;
+      totalCost += getVariableActionCost(act.amount || 1, act.actionType, getActionMode(act));
     }
   });
 
   const remainingPoints = player.points - totalCost;
   const isOverBudget = remainingPoints < 0;
-  const mineLimitReached = minesPlaced >= mineLimit;
 
-  // Living targets
   const livingTargets = allPlayers.filter((p) => p.isAlive && p.id !== player.id);
-  const transferTargets = livingTargets.filter((target) =>
-    isSquareInPlayerRange(player.x, player.y, target.x, target.y, mapSize)
-  );
+  const transferTargets =
+    mode === 'ranged'
+      ? livingTargets.filter((target) =>
+          isSquareInPlayerRange(player.x, player.y, target.x, target.y, mapSize)
+        )
+      : livingTargets;
   const selectedTransferTarget = transferTargets.find((target) => target.id === targetPlayerId);
-  const assassinationTargets = livingTargets;
-  const selectedAssassinationTarget = assassinationTargets.find(
-    (target) => target.id === assassinationTargetId
-  );
-  const isAssassinationDisabled = assassinationCost <= 0;
+  const transferCostPerUnit = getVariableActionCostPerUnit('send_points', mode);
+  const attackCostPerUnit = getVariableActionCostPerUnit('attack', mode);
+  const isTransferModeDisabled = !enabledActionModes[getActionModeKey('send_points', mode)!];
+  const isAttackModeDisabled = !enabledActionModes[getActionModeKey('attack', mode)!];
+  const isNukeLocked = currentDay < nukeUnlockDay;
+  const isTransferActionDisabled =
+    !enabledActionModes.transfer_ranged && !enabledActionModes.transfer_out_of_range;
 
   // Owned assets
   const ownedArmedSilos = buildings.filter(
@@ -234,14 +283,10 @@ export const ActionPlanner: React.FC<ActionPlannerProps> = ({
           ? allowPartial
           : undefined,
       buildingType: actType === 'build' ? buildingType : undefined,
-      x: actType === 'assassinate' ? undefined : selectedTile?.x,
-      y: actType === 'assassinate' ? undefined : selectedTile?.y,
-      targetPlayerId:
-        actType === 'send_points'
-          ? selectedTransferTarget?.id
-          : actType === 'assassinate'
-          ? selectedAssassinationTarget?.id
-          : undefined,
+      mode: actType === 'send_points' || actType === 'attack' ? mode : undefined,
+      x: selectedTile?.x,
+      y: selectedTile?.y,
+      targetPlayerId: actType === 'send_points' ? selectedTransferTarget?.id : undefined,
       ...extra,
     });
   };
@@ -323,7 +368,7 @@ export const ActionPlanner: React.FC<ActionPlannerProps> = ({
           )}
 
           {/* Action Tabs — ordered by resolution priority group */}
-          <div className="grid grid-cols-3 sm:grid-cols-6 gap-1 bg-zinc-950 p-1 rounded-xl border border-zinc-800">
+          <div className="grid grid-cols-3 sm:grid-cols-5 gap-1 bg-zinc-950 p-1 rounded-xl border border-zinc-800">
             {ACTION_TABS.map((tab) => {
               const Icon = tab.icon;
               const isActive =
@@ -335,7 +380,7 @@ export const ActionPlanner: React.FC<ActionPlannerProps> = ({
                   disabled={
                     isClosed ||
                     !player.isAlive ||
-                    (tab.id === 'assassinate' && isAssassinationDisabled)
+                    (tab.id === 'send_points' && isTransferActionDisabled)
                   }
                   onClick={() => {
                     const next = isActive ? null : tab.id;
@@ -427,9 +472,16 @@ export const ActionPlanner: React.FC<ActionPlannerProps> = ({
                           y: selectedNukeSilo.y,
                         })
                       : t('Click a ready silo on the map to select its launch target.')
-                    : t('Click a highlighted tile to strike. 1 pt = 1 damage. Current range is blue; projected range after moves is purple (attacks only).')}
-                </div>
-                {isNukeTargeting ? (
+                    : mode === 'ranged'
+                      ? t('Click a highlighted tile in range to strike. 1 pt = 1 damage. Current range is blue; projected range after moves is purple.')
+                      : t('Click any tile on the map to strike. Out-of-range attacks cost 2 pts per 1 damage.')}
+                 </div>
+                 {isNukeTargeting && isNukeLocked && (
+                   <div className="text-[10px] text-red-300 font-mono">
+                     {t('Nukes are locked until Day {day}.', { day: nukeUnlockDay })}
+                   </div>
+                 )}
+                 {isNukeTargeting ? (
                   <div className="grid grid-cols-2 gap-2 items-center">
                     <div>
                       <label className="text-[10px] text-zinc-400 block mb-0.5">{t('Target Tile:')}</label>
@@ -445,6 +497,17 @@ export const ActionPlanner: React.FC<ActionPlannerProps> = ({
                   </div>
                 ) : (
                   <>
+                    <ActionModeToggle
+                      actionType="attack"
+                      mode={mode}
+                      onChange={(next) => onActionConfigChange({ mode: next })}
+                      enabledModes={enabledActionModes}
+                    />
+                    {isAttackModeDisabled && (
+                      <div className="text-[10px] text-red-300 font-mono">
+                        {t('This attack mode is disabled in the current game.')}
+                      </div>
+                    )}
                     <div className="grid grid-cols-2 gap-2 items-center">
                       <div>
                         <label className="text-[10px] text-zinc-400 block mb-0.5">
@@ -477,6 +540,9 @@ export const ActionPlanner: React.FC<ActionPlannerProps> = ({
                         checked={allowPartial}
                         onChange={(checked) => onActionConfigChange({ allowPartial: checked })}
                       />
+                      <span className="text-[10px] text-amber-300 font-mono">
+                        {t('{cost} pt/damage', { cost: attackCostPerUnit })}
+                      </span>
                     </div>
                     {enabledBuildings.silo && ownedArmedSilos.length > 0 && (
                       <div className="flex items-center gap-1.5 text-[10px] text-red-300/90 font-mono">
@@ -485,61 +551,6 @@ export const ActionPlanner: React.FC<ActionPlannerProps> = ({
                           plural: ownedArmedSilos.length > 1 ? 's' : '',
                           positions: ownedArmedSilos.map((s) => `(${s.x}, ${s.y})`).join(', '),
                         })}
-                      </div>
-                    )}
-                  </>
-                )}
-              </div>
-            )}
-
-            {/* ASSASSINATE */}
-            {activeTab === 'assassinate' && (
-              <div className="flex flex-col gap-2">
-                <div className="text-[11px] text-zinc-300">
-                  <span className="font-semibold text-white">{t('Assassinate:')}</span>{' '}
-                  {isAssassinationDisabled
-                    ? t('This action is disabled for the current game.')
-                    : t('No range limit. Pick a living opponent to deal {damage} guaranteed damage for {cost} pt.', {
-                        damage: ASSASSINATION_DAMAGE,
-                        cost: assassinationCost,
-                      })}
-                </div>
-                {!isAssassinationDisabled && (
-                  <>
-                    <div className="flex items-center gap-2">
-                      <select
-                        value={assassinationTargetId}
-                        onChange={(e) =>
-                          onActionConfigChange({ assassinationTargetId: e.target.value })
-                        }
-                        className="bg-zinc-950 border border-zinc-700 text-xs text-white rounded px-2 py-1 flex-1"
-                      >
-                        <option value="">{t('Select Target')}</option>
-                        {assassinationTargets.map((target) => (
-                          <option key={target.id} value={target.id}>
-                            {target.username} ({target.x}, {target.y}) - {target.health} HP
-                          </option>
-                        ))}
-                      </select>
-                      <button
-                        disabled={
-                          isClosed || !player.isAlive || !selectedAssassinationTarget
-                        }
-                        onClick={() => handleQueueAction('assassinate')}
-                        className="px-3 py-1 bg-red-600 hover:bg-red-500 text-white rounded text-xs font-bold disabled:opacity-40"
-                      >
-                        {t('Assassinate')}
-                      </button>
-                    </div>
-                    <div className="text-[10px] text-red-300/90 font-mono">
-                      {t('Fixed cost: {cost} pt. Damage: {damage} HP. Range: unlimited.', {
-                        cost: assassinationCost,
-                        damage: ASSASSINATION_DAMAGE,
-                      })}
-                    </div>
-                    {assassinationTargets.length === 0 && (
-                      <div className="text-[10px] text-zinc-400 font-mono">
-                        {t('No living opponents available.')}
                       </div>
                     )}
                   </>
@@ -594,34 +605,29 @@ export const ActionPlanner: React.FC<ActionPlannerProps> = ({
                   <span className="font-semibold text-white">{t('Build:')}</span>{' '}
                   {t('Click a highlighted tile in your current range to build. Click your own bank in range to claim it. Queued moves do not extend building range.')}
                 </div>
-                <div className="grid grid-cols-4 gap-1.5">
+                <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5">
                   {[
                     { type: 'mine', label: 'Mine (1 pt)' },
                     { type: 'outpost', label: 'Outpost (1 pt)' },
                     { type: 'silo', label: 'Nuke Silo (2 pt)' },
                     { type: 'bank', label: 'Bank (1 pt)' },
+                    { type: 'signal_blocker', label: 'Signal Jammer (2 pt)' },
                   ].map((b) => {
                     const isBuildingEnabled = enabledBuildings[b.type as BuildingType];
-                    const isMineAtLimit = b.type === 'mine' && mineLimitReached;
                     return (
                       <button
                         key={b.type}
-                        disabled={!isBuildingEnabled || isMineAtLimit}
+                        disabled={!isBuildingEnabled}
                         onClick={() =>
                           onActionConfigChange({ buildingType: b.type as BuildingType })
                         }
                         title={
                           !isBuildingEnabled
                             ? t('{type} is disabled in this game', { type: t(b.type) })
-                            : isMineAtLimit
-                              ? t('Mine limit reached ({placed}/{limit}). Detonated mines still count.', {
-                                  placed: minesPlaced,
-                                  limit: mineLimit,
-                                })
-                              : t(b.label)
+                            : t(b.label)
                         }
                         className={`p-1.5 md:py-1.5 rounded border text-center text-[10px] font-bold ${
-                          buildingType === b.type && isBuildingEnabled && !isMineAtLimit
+                          buildingType === b.type && isBuildingEnabled
                             ? 'bg-amber-500/20 border-amber-500 text-white'
                             : 'bg-zinc-950 border-zinc-800 text-zinc-400'
                         } disabled:opacity-40 disabled:cursor-not-allowed`}
@@ -631,22 +637,6 @@ export const ActionPlanner: React.FC<ActionPlannerProps> = ({
                     );
                   })}
                 </div>
-                {enabledBuildings.mine && (
-                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[10px] font-mono">
-                    <span className={mineLimitReached ? 'text-red-300' : 'text-zinc-400'}>
-                      {t('Mines: {placed}/{limit} placed', {
-                        placed: minesPlaced,
-                        limit: mineLimit,
-                      })}
-                      {mineLimitReached ? t(' (limit reached)') : ''}
-                    </span>
-                    <span className="text-zinc-500">
-                      {nextMineLimitDay
-                        ? t('+1 on Day {day}', { day: nextMineLimitDay })
-                        : t('No further increases')}
-                    </span>
-                  </div>
-                )}
                 <div className="flex items-center justify-between pt-1">
                   <span className="text-[10px] font-mono text-zinc-400">
                     {t('Target: {target}', {
@@ -667,15 +657,28 @@ export const ActionPlanner: React.FC<ActionPlannerProps> = ({
               <div className="flex flex-col gap-2">
                 <div className="text-[11px] text-zinc-300">
                   <span className="font-semibold text-white">{t('Transfer Points:')}</span>{' '}
-                  {t('Click an ally in your current range, or pick a recipient below. Transfers resolve before movement, so only the blue current range counts. 1 pt = 1 transferred point.')}
+                  {mode === 'ranged'
+                    ? t('Click an ally in your current range, or pick one below. Transfers resolve before movement, so only the blue current range counts. 1 pt = 1 transferred point.')
+                    : t('Pick any living opponent below. Out-of-range transfers cost 2 pts per transferred point.')}
                 </div>
+                <ActionModeToggle
+                  actionType="send_points"
+                  mode={mode}
+                  onChange={(next) => onActionConfigChange({ mode: next })}
+                  enabledModes={enabledActionModes}
+                />
+                {isTransferModeDisabled && (
+                  <div className="text-[10px] text-red-300 font-mono">
+                    {t('This transfer mode is disabled in the current game.')}
+                  </div>
+                )}
                 <div className="flex items-center gap-2">
                   <select
                     value={selectedTransferTarget?.id ?? ''}
                     onChange={(e) => onActionConfigChange({ targetPlayerId: e.target.value })}
                     className="bg-zinc-950 border border-zinc-700 text-xs text-white rounded px-2 py-1 flex-1"
                   >
-                    <option value="">{t('Select Ally Recipient')}</option>
+                    <option value="">{t('Select Recipient')}</option>
                     {transferTargets.map((t) => (
                       <option key={t.id} value={t.id}>
                         {t.username} ({t.x}, {t.y})
@@ -695,7 +698,9 @@ export const ActionPlanner: React.FC<ActionPlannerProps> = ({
                     title={t('You can plan any amount, even if you do not have enough points yet')}
                   />
                   <button
-                    disabled={isClosed || !player.isAlive || !selectedTransferTarget}
+                    disabled={
+                      isClosed || !player.isAlive || !selectedTransferTarget || isTransferModeDisabled
+                    }
                     onClick={() => handleQueueAction('send_points')}
                     className="px-3 py-1 bg-blue-600 hover:bg-blue-500 text-white rounded text-xs font-bold disabled:opacity-40"
                   >
@@ -707,9 +712,14 @@ export const ActionPlanner: React.FC<ActionPlannerProps> = ({
                   onChange={(checked) => onActionConfigChange({ allowPartial: checked })}
                 />
                 <div className="text-[10px] text-cyan-400 font-mono">
-                  {transferTargets.length === 0
-                    ? t('No living allies in your current range.')
-                    : t('Blue = current range (transfers happen before movement).')}
+                  {mode === 'ranged'
+                    ? transferTargets.length === 0
+                      ? t('No living opponents in your current range.')
+                      : t('Blue = current range (transfers happen before movement).')
+                    : t('Any living opponent can receive points in this mode.')}
+                </div>
+                <div className="text-[10px] text-amber-300 font-mono">
+                  {t('{cost} pt(s) spent per point sent', { cost: transferCostPerUnit })}
                 </div>
                 <div className="text-[10px] text-zinc-500">
                   {t('You can queue a transfer even if you do not have enough points yet (for example, if an ally is sending points this round).')}
@@ -742,12 +752,11 @@ export const ActionPlanner: React.FC<ActionPlannerProps> = ({
               <div className="flex flex-col gap-1 max-h-36 overflow-y-auto scrollbar-thin">
                 {sortedActions.map(({ act, originalIndex }, idx) => {
                   const pGroup = getActionPriorityGroup(act.actionType);
-                  const fixed = getFixedActionCost(
-                    act.actionType,
-                    act.buildingType,
-                    assassinationCost
-                  );
-                  const cost = fixed !== null ? fixed : act.amount || 1;
+                  const fixed = getFixedActionCost(act.actionType, act.buildingType);
+                  const cost =
+                    fixed !== null
+                      ? fixed
+                      : getVariableActionCost(act.amount || 1, act.actionType, getActionMode(act));
                   const prevGroup =
                     idx > 0
                       ? getActionPriorityGroup(sortedActions[idx - 1].act.actionType)
@@ -789,6 +798,11 @@ export const ActionPlanner: React.FC<ActionPlannerProps> = ({
                           )}
                           {targetName && (
                             <span className="text-blue-300 truncate">→ {targetName}</span>
+                          )}
+                          {act.mode && (
+                            <span className="text-[8px] font-mono font-bold px-1 rounded bg-zinc-800 text-cyan-300 border border-zinc-700">
+                              {act.mode === 'out_of_range' ? t('OUT OF RANGE') : t('RANGED')}
+                            </span>
                           )}
                           {nukeSilo && (
                             <span className="text-red-300 font-mono">

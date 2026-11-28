@@ -2,7 +2,14 @@
  * Centralized Game Rules & Constants
  * Reference: RULE_DECISIONS.md & Master Prompt
  */
-import { ActionType, BuildingType } from '../types/game';
+import {
+  ActionData,
+  ActionMode,
+  ActionModeKey,
+  ActionType,
+  Building,
+  BuildingType,
+} from '../types/game';
 
 /**
  * The first coordinate is always 1. Map size is chosen per-game by an admin.
@@ -31,32 +38,43 @@ export const PLAYER_HEALTH_OPTIONS: number[] = Array.from(
 
 export const DEFAULT_REWARD_POOL = 100;
 
-/**
- * Each player may place this many mines over the lifetime of a game. Mines
- * that detonate or are destroyed still count toward the total.
- */
-export const DEFAULT_MINE_LIMIT = 2;
-export const MINE_LIMIT_MIN = 0;
-export const MINE_LIMIT_MAX = 99;
+export const DEFAULT_NUKE_UNLOCK_DAY = 1;
+export const NUKE_UNLOCK_DAY_MIN = 1;
+export const NUKE_UNLOCK_DAY_MAX = 999;
 
-/** The mine limit grows by +1 every N days. */
-export const DEFAULT_MINE_LIMIT_INCREASE_DAYS = 10;
-export const MINE_LIMIT_INCREASE_DAYS_MIN = 1;
-export const MINE_LIMIT_INCREASE_DAYS_MAX = 999;
+export const ALL_BUILDING_TYPES: BuildingType[] = [
+  'mine',
+  'outpost',
+  'silo',
+  'bank',
+  'signal_blocker',
+];
 
-/**
- * Assassination is a range-free attack that costs a fixed number of points
- * for 1 guaranteed damage. Admins can change the cost per game; 0 disables it.
- */
-export const DEFAULT_ASSASSINATION_COST = 3;
-export const ASSASSINATION_COST_MIN = 0;
-export const ASSASSINATION_COST_MAX = 99;
-export const ASSASSINATION_DAMAGE = 1;
+export const ALL_ACTION_MODE_KEYS: ActionModeKey[] = [
+  'transfer_ranged',
+  'transfer_out_of_range',
+  'attack_ranged',
+  'attack_out_of_range',
+];
 
-export const ALL_BUILDING_TYPES: BuildingType[] = ['mine', 'outpost', 'silo', 'bank'];
+export const ACTION_MODE_LABELS: Record<ActionModeKey, string> = {
+  transfer_ranged: 'Transfer: Ranged',
+  transfer_out_of_range: 'Transfer: Out of Range',
+  attack_ranged: 'Attack: Ranged',
+  attack_out_of_range: 'Attack: Out of Range',
+};
 
 export function createDefaultBuildingConfig(): Record<BuildingType, boolean> {
-  return { mine: true, outpost: true, silo: true, bank: true };
+  return { mine: true, outpost: true, silo: true, bank: true, signal_blocker: true };
+}
+
+export function createDefaultActionModes(): Record<ActionModeKey, boolean> {
+  return {
+    transfer_ranged: true,
+    transfer_out_of_range: true,
+    attack_ranged: true,
+    attack_out_of_range: true,
+  };
 }
 
 export function isValidMapSize(size: number): boolean {
@@ -81,62 +99,12 @@ export function isValidRewardPool(pool: number): boolean {
   return Number.isSafeInteger(pool) && pool >= 0;
 }
 
-export function isValidMineLimit(limit: number): boolean {
+export function isValidNukeUnlockDay(day: number): boolean {
   return (
-    Number.isInteger(limit) &&
-    limit >= MINE_LIMIT_MIN &&
-    limit <= MINE_LIMIT_MAX
+    Number.isInteger(day) &&
+    day >= NUKE_UNLOCK_DAY_MIN &&
+    day <= NUKE_UNLOCK_DAY_MAX
   );
-}
-
-export function isValidMineLimitIncreaseDays(days: number): boolean {
-  return (
-    Number.isInteger(days) &&
-    days >= MINE_LIMIT_INCREASE_DAYS_MIN &&
-    days <= MINE_LIMIT_INCREASE_DAYS_MAX
-  );
-}
-
-export function isValidAssassinationCost(cost: number): boolean {
-  return (
-    Number.isInteger(cost) &&
-    cost >= ASSASSINATION_COST_MIN &&
-    cost <= ASSASSINATION_COST_MAX
-  );
-}
-
-/**
- * Base mine limit plus one extra mine for every completed interval. The limit
- * increases on day 10, 20, 30, ... when the interval is 10.
- */
-export function getMineLimitForDay(
-  baseLimit: number,
-  day: number,
-  increaseEveryDays: number
-): number {
-  const base = Math.max(0, Math.floor(Number.isFinite(baseLimit) ? baseLimit : 0));
-  const interval = Math.floor(
-    Number.isFinite(increaseEveryDays) ? increaseEveryDays : 0
-  );
-  if (interval <= 0) return base;
-  const safeDay = Math.max(0, Math.floor(Number.isFinite(day) ? day : 0));
-  return base + Math.floor(safeDay / interval);
-}
-
-/**
- * The next day on which the mine limit will be higher, or null when the
- * increase interval is disabled.
- */
-export function getNextMineLimitIncreaseDay(
-  day: number,
-  increaseEveryDays: number
-): number | null {
-  const interval = Math.floor(
-    Number.isFinite(increaseEveryDays) ? increaseEveryDays : 0
-  );
-  if (interval <= 0) return null;
-  const safeDay = Math.max(1, Math.floor(Number.isFinite(day) ? day : 1));
-  return Math.ceil((safeDay + 1) / interval) * interval;
 }
 
 /**
@@ -202,6 +170,12 @@ export const GAME_RULES = {
       maxValue: 5,
       claimCost: 1,
     },
+    signal_blocker: {
+      cost: 2,
+      health: 1,
+      blocksMovement: true,
+      ownerOnlyVisible: false,
+    },
   } as const,
 
   // Daily cycle schedule (UTC)
@@ -243,7 +217,7 @@ export const NUKE_BLAST_OFFSETS: ReadonlyArray<{
  * Priority 2: Healing
  * Priority 3: Building (and Claiming Bank)
  * Priority 4: Moving
- * Priority 5: Attacking (and Nuclear launch / Assassination)
+ * Priority 5: Attacking (and Nuclear launch)
  */
 export function getActionPriorityGroup(actionType: ActionType): 1 | 2 | 3 | 4 | 5 {
   switch (actionType) {
@@ -257,7 +231,6 @@ export function getActionPriorityGroup(actionType: ActionType): 1 | 2 | 3 | 4 | 
     case 'move':
       return 4;
     case 'attack':
-    case 'assassinate':
     case 'launch_nuke':
       return 5;
   }
@@ -268,18 +241,64 @@ export function getActionPriorityGroup(actionType: ActionType): 1 | 2 | 3 | 4 | 
  */
 export function getFixedActionCost(
   actionType: ActionType,
-  buildingType?: BuildingType,
-  assassinationCost: number = DEFAULT_ASSASSINATION_COST
+  buildingType?: BuildingType
 ): number | null {
   if (actionType === 'move') return 1;
   if (actionType === 'claim_bank') return GAME_RULES.BUILDINGS.bank.claimCost;
   if (actionType === 'launch_nuke') return GAME_RULES.BUILDINGS.silo.launchCost;
-  if (actionType === 'assassinate') return assassinationCost;
   if (actionType === 'build') {
     if (!buildingType) return 1;
     return GAME_RULES.BUILDINGS[buildingType].cost;
   }
-  return null; // send_points, heal, attack are variable amount
+  return null;
+}
+
+export function getActionMode(action: Pick<ActionData, 'actionType' | 'mode'>): ActionMode {
+  return action.mode === 'out_of_range' ? 'out_of_range' : 'ranged';
+}
+
+export function getActionModeKey(
+  actionType: ActionType,
+  mode: ActionMode
+): ActionModeKey | null {
+  if (actionType === 'send_points') {
+    return mode === 'out_of_range' ? 'transfer_out_of_range' : 'transfer_ranged';
+  }
+  if (actionType === 'attack') {
+    return mode === 'out_of_range' ? 'attack_out_of_range' : 'attack_ranged';
+  }
+  return null;
+}
+
+export function getVariableActionCostPerUnit(
+  actionType: ActionType,
+  mode: ActionMode
+): number {
+  if (actionType === 'send_points' && mode === 'out_of_range') return 2;
+  if (actionType === 'attack' && mode === 'out_of_range') return 2;
+  return 1;
+}
+
+export function getVariableActionCost(
+  amount: number,
+  actionType: ActionType,
+  mode: ActionMode
+): number {
+  const units = Math.max(0, Math.floor(Number.isFinite(amount) ? amount : 0));
+  return units * getVariableActionCostPerUnit(actionType, mode);
+}
+
+export function isTileNukeBlocked(
+  buildings: Building[],
+  x: number,
+  y: number
+): boolean {
+  return buildings.some(
+    (b) =>
+      b.type === 'signal_blocker' &&
+      Math.abs(b.x - x) <= 1 &&
+      Math.abs(b.y - y) <= 1
+  );
 }
 
 /**

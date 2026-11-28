@@ -5,7 +5,11 @@
 import assert from 'assert';
 import { GameEngine } from '../server/engine';
 import { GameStateData, ActionSubmission, Building } from '../src/types/game';
-import { GAME_RULES, deterministicShuffle } from '../src/game/rules';
+import {
+  GAME_RULES,
+  createDefaultActionModes,
+  deterministicShuffle,
+} from '../src/game/rules';
 
 function runTestSuite() {
   console.log('=== Starting Game Engine Test Suite ===\n');
@@ -652,7 +656,7 @@ function runTestSuite() {
       actions,
       2002,
       25,
-      { mine: false, outpost: true, silo: false, bank: false }
+      { mine: false, outpost: true, silo: false, bank: false, signal_blocker: true }
     );
 
     assert.strictEqual(result.nextStateData.buildings.length, 2, 'Existing buildings remain on the map');
@@ -870,17 +874,15 @@ function runTestSuite() {
     console.log('  Passed: Partial transfers scale down, strict transfers cancel.');
   }
 
-  // Test 17: Lifetime mine limits include destroyed mines and grow over time
-  console.log('\nTest 17: Lifetime Mine Limits');
+  console.log('\nTest 17: Action Modes And Unlimited Mines');
   {
     const state: GameStateData = {
       prioritySeed: 12345,
       playerPriorityOrder: ['p1'],
       players: {
-        p1: { id: 'p1', username: 'P1', avatarUrl: '', health: 3, points: 5, x: 5, y: 5, isAlive: true, peaceVote: 'no' },
+        p1: { id: 'p1', username: 'P1', avatarUrl: '', health: 3, points: 10, x: 5, y: 5, isAlive: true, peaceVote: 'no' },
       },
       buildings: [],
-      minesPlaced: { p1: 2 },
     };
 
     const buildMine = (id: string, x: number, y: number, orderIndex: number): ActionSubmission => ({
@@ -892,52 +894,21 @@ function runTestSuite() {
       data: { actionType: 'build', buildingType: 'mine', x, y, orderIndex },
     });
 
-    // Day 9 limit is still 2. Both earlier mines are gone from the map, but
-    // they still count because the lifetime total was persisted.
-    const day9 = GameEngine.resolveRound(
+    const unlimited = GameEngine.resolveRound(
       state,
-      [buildMine('a-day9', 5, 6, 0)],
+      [buildMine('a-mine-1', 5, 6, 0), buildMine('a-mine-2', 5, 4, 1)],
       3003,
-      undefined,
-      undefined,
-      undefined,
-      2,
-      10,
-      9
-    );
-    assert.strictEqual(day9.nextStateData.buildings.length, 0, 'No mine may be built at the Day 9 limit');
-    assert(
-      day9.events.some((e) => e.type === 'cancelled' && e.reason === 'Mine limit reached'),
-      'Over-limit build must be cancelled'
-    );
-    assert.strictEqual(day9.nextStateData.minesPlaced?.['p1'], 2, 'Lifetime count is unchanged by a rejected build');
-
-    // Day 10 raises the limit to 3, so exactly one of two queued mines succeeds.
-    const day10 = GameEngine.resolveRound(
-      state,
-      [buildMine('a-day10-first', 5, 6, 0), buildMine('a-day10-second', 5, 4, 1)],
-      3004,
-      undefined,
-      undefined,
-      undefined,
-      2,
-      10,
-      10
+      25
     );
     assert.strictEqual(
-      day10.events.filter((e) => e.type === 'build' && e.buildingType === 'mine').length,
-      1,
-      'Day 10 must allow exactly one more mine'
+      unlimited.events.filter((e) => e.type === 'build' && e.buildingType === 'mine').length,
+      2,
+      'Mines must be unlimited'
     );
-    assert.strictEqual(day10.nextStateData.minesPlaced?.['p1'], 3, 'Lifetime count increments only on success');
-    assert.strictEqual(day10.nextStateData.players['p1'].points, 5, 'Only the successful mine costs a point');
-    console.log('  Passed: Mine limits count removed mines and increase on schedule.');
-  }
+    assert.strictEqual(unlimited.nextStateData.buildings.length, 2, 'Both mines must be placed');
+    assert.strictEqual(unlimited.nextStateData.players['p1'].points, 9, 'Each mine costs one point');
 
-  // Test 18: Assassination ignores range and uses the configured fixed cost
-  console.log('\nTest 18: Assassination');
-  {
-    const state: GameStateData = {
+    const transferState: GameStateData = {
       prioritySeed: 12345,
       playerPriorityOrder: ['p1', 'p2'],
       players: {
@@ -946,78 +917,262 @@ function runTestSuite() {
       },
       buildings: [],
     };
+    const transferAction: ActionSubmission = {
+      id: 'a-transfer',
+      gameId: 'g1',
+      day: 1,
+      playerId: 'p1',
+      priorityGroup: 1,
+      data: { actionType: 'send_points', mode: 'out_of_range', targetPlayerId: 'p2', amount: 2, orderIndex: 0 },
+    };
 
-    const actions: ActionSubmission[] = [
-      {
-        id: 'a-assassinate',
-        gameId: 'g1',
-        day: 1,
-        playerId: 'p1',
-        priorityGroup: 5,
-        data: { actionType: 'assassinate', targetPlayerId: 'p2', orderIndex: 0 },
-      },
-    ];
+    const paidTransfer = GameEngine.resolveRound(transferState, [transferAction], 3010, 25);
+    const transferEvent = paidTransfer.events.find((e) => e.type === 'send_points');
+    assert(transferEvent, 'Out-of-range transfer must execute');
+    assert.strictEqual(transferEvent?.amount, 2, 'Transfer amount is the number of points delivered');
+    assert.strictEqual(paidTransfer.nextStateData.players['p1'].points, 2, 'Out-of-range transfer costs two points per point sent');
+    assert.strictEqual(paidTransfer.nextStateData.players['p2'].points, 3, 'Recipient receives the transferred points');
 
-    // Default cost is 3 and the target is far outside any normal attack range.
-    const result = GameEngine.resolveRound(state, actions, 3005, 25);
-    assert(
-      result.events.some((e) => e.type === 'attack' && e.targetPlayerId === 'p2'),
-      'Assassination must execute regardless of distance'
-    );
-    assert.strictEqual(result.nextStateData.players['p2'].health, 2, 'Assassination deals 1 damage');
-    assert.strictEqual(result.nextStateData.players['p1'].points, 3, 'Assassination costs 3 points then grants the round point');
-
-    // Admin-configured cost is respected.
-    const expensive = GameEngine.resolveRound(
-      state,
-      actions,
-      3006,
+    const disabledModes = createDefaultActionModes();
+    disabledModes.transfer_out_of_range = false;
+    const disabledTransfer = GameEngine.resolveRound(
+      transferState,
+      [transferAction],
+      3011,
       25,
       undefined,
       undefined,
       undefined,
-      undefined,
-      1,
-      5
+      disabledModes
     );
-    assert.strictEqual(expensive.nextStateData.players['p1'].points, 1, 'Configured cost of 5 is deducted');
-    assert.strictEqual(expensive.nextStateData.players['p2'].health, 2, 'Damage is still 1');
+    assert(
+      disabledTransfer.events.some((e) => e.type === 'cancelled'),
+      'Disabled transfer mode must cancel queued transfers'
+    );
+    assert.strictEqual(disabledTransfer.nextStateData.players['p1'].points, 6, 'Disabled transfer spends no points');
+    assert.strictEqual(disabledTransfer.nextStateData.players['p2'].points, 1, 'Disabled transfer delivers no points');
+    console.log('  Passed: Mines are unlimited and transfer modes enforce range, cost and enablement.');
+  }
 
-    // Cost 0 disables the action entirely.
-    const disabled = GameEngine.resolveRound(
-      state,
-      actions,
+  console.log('\nTest 18: Attack Modes, Nuke Rules And Silo Progression');
+  {
+    const attackState: GameStateData = {
+      prioritySeed: 12345,
+      playerPriorityOrder: ['p1', 'p2'],
+      players: {
+        p1: { id: 'p1', username: 'P1', avatarUrl: '', health: 3, points: 5, x: 1, y: 1, isAlive: true, peaceVote: 'no' },
+        p2: { id: 'p2', username: 'P2', avatarUrl: '', health: 3, points: 0, x: 25, y: 25, isAlive: true, peaceVote: 'no' },
+      },
+      buildings: [],
+    };
+    const outOfRangeAttack: ActionSubmission = {
+      id: 'a-attack-far',
+      gameId: 'g1',
+      day: 1,
+      playerId: 'p1',
+      priorityGroup: 5,
+      data: { actionType: 'attack', mode: 'out_of_range', x: 25, y: 25, amount: 2, orderIndex: 0 },
+    };
+
+    const farAttack = GameEngine.resolveRound(attackState, [outOfRangeAttack], 3005, 25);
+    const attackEvent = farAttack.events.find((e) => e.type === 'attack');
+    assert(attackEvent, 'Out-of-range attack must execute');
+    assert.strictEqual(attackEvent?.amount, 4, 'Out-of-range attack costs two points per damage');
+    assert.strictEqual(attackEvent?.damage, 2, 'Out-of-range attack deals requested damage');
+    assert.strictEqual(farAttack.nextStateData.players['p2'].health, 1, 'Out-of-range attack damages the target');
+    assert.strictEqual(farAttack.nextStateData.players['p1'].points, 2, 'Out-of-range attack deducts its full cost');
+
+    const rangedAttack: ActionSubmission = {
+      ...outOfRangeAttack,
+      id: 'a-attack-ranged',
+      data: { ...outOfRangeAttack.data, mode: 'ranged' },
+    };
+    const blockedAttack = GameEngine.resolveRound(attackState, [rangedAttack], 3006, 25);
+    assert(
+      !blockedAttack.events.some((e) => e.type === 'attack'),
+      'Ranged attack must cancel when the target is outside range'
+    );
+    assert.strictEqual(blockedAttack.nextStateData.players['p2'].health, 3, 'Cancelled ranged attack deals no damage');
+    assert.strictEqual(blockedAttack.nextStateData.players['p1'].points, 6, 'Cancelled ranged attack spends no points');
+
+    const disabledAttackModes = createDefaultActionModes();
+    disabledAttackModes.attack_out_of_range = false;
+    const disabledAttack = GameEngine.resolveRound(
+      attackState,
+      [outOfRangeAttack],
       3007,
       25,
       undefined,
       undefined,
       undefined,
+      disabledAttackModes
+    );
+    assert(
+      disabledAttack.events.some((e) => e.type === 'cancelled'),
+      'Disabled attack mode must cancel queued attacks'
+    );
+    assert.strictEqual(disabledAttack.nextStateData.players['p2'].health, 3, 'Disabled attack deals no damage');
+    assert.strictEqual(disabledAttack.nextStateData.players['p1'].points, 6, 'Disabled attack spends no points');
+
+    const nukeState: GameStateData = {
+      prioritySeed: 12345,
+      playerPriorityOrder: ['p1', 'p2'],
+      players: {
+        p1: { id: 'p1', username: 'P1', avatarUrl: '', health: 3, points: 10, x: 5, y: 5, isAlive: true, peaceVote: 'no' },
+        p2: { id: 'p2', username: 'P2', avatarUrl: '', health: 5, points: 3, x: 10, y: 10, isAlive: true, peaceVote: 'no' },
+      },
+      buildings: [
+        { id: 'silo-1', type: 'silo', ownerId: 'p1', x: 4, y: 5, health: 1, isArmed: true },
+      ],
+    };
+    const launchAction: ActionSubmission = {
+      id: 'a-nuke',
+      gameId: 'g1',
+      day: 5,
+      playerId: 'p1',
+      priorityGroup: 5,
+      data: { actionType: 'launch_nuke', buildingId: 'silo-1', x: 10, y: 10, orderIndex: 0 },
+    };
+
+    const lockedNuke = GameEngine.resolveRound(
+      nukeState,
+      [launchAction],
+      3008,
+      25,
       undefined,
-      1,
-      0
+      undefined,
+      4,
+      undefined,
+      5
     );
     assert(
-      !disabled.events.some((e) => e.type === 'attack'),
-      'Disabled assassination must not deal damage'
+      lockedNuke.events.some((e) => e.type === 'cancelled' && e.reason === 'Nukes are locked until Day 5'),
+      'Nuke unlock day must block early launches'
     );
-    assert(
-      disabled.events.some((e) => e.type === 'cancelled'),
-      'Disabled assassination must be cancelled'
-    );
-    assert.strictEqual(disabled.nextStateData.players['p2'].health, 3, 'Disabled assassination leaves health unchanged');
-    assert.strictEqual(disabled.nextStateData.players['p1'].points, 6, 'Disabled assassination spends no points');
+    assert(lockedNuke.nextStateData.buildings.some((b) => b.id === 'silo-1'), 'Locked launch must not consume the silo');
+    assert.strictEqual(lockedNuke.nextStateData.players['p1'].points, 11, 'Locked launch spends no points');
+    assert.strictEqual(lockedNuke.nextStateData.players['p2'].health, 5, 'Locked launch deals no damage');
 
-    // Unaffordable assassination is cancelled.
-    const poorState: GameStateData = JSON.parse(JSON.stringify(state));
-    poorState.players['p1'].points = 2;
-    const poor = GameEngine.resolveRound(poorState, actions, 3008, 25);
-    assert(
-      !poor.events.some((e) => e.type === 'attack'),
-      'Unaffordable assassination must not execute'
+    const unlockedNuke = GameEngine.resolveRound(
+      nukeState,
+      [launchAction],
+      3009,
+      25,
+      undefined,
+      undefined,
+      5,
+      undefined,
+      5
     );
-    assert.strictEqual(poor.nextStateData.players['p2'].health, 3, 'Unaffordable assassination deals no damage');
+    assert(unlockedNuke.events.some((e) => e.type === 'nuke_launch'), 'Nuke must launch on the unlock day');
+    assert(!unlockedNuke.nextStateData.buildings.some((b) => b.id === 'silo-1'), 'Successful launch consumes the silo');
+    assert.strictEqual(unlockedNuke.nextStateData.players['p2'].health, 2, 'Nuke center deals three damage');
+    assert.strictEqual(unlockedNuke.nextStateData.players['p1'].points, 10, 'Nuke launch cost is deducted');
 
-    console.log('  Passed: Assassination ignores range, respects cost, and can be disabled.');
+    const jammedState: GameStateData = JSON.parse(JSON.stringify(nukeState));
+    jammedState.buildings.push({ id: 'jammer-1', type: 'signal_blocker', ownerId: 'p1', x: 9, y: 10, health: 1 });
+    const jammedNuke = GameEngine.resolveRound(
+      jammedState,
+      [launchAction],
+      3010,
+      25,
+      undefined,
+      undefined,
+      5,
+      undefined,
+      5
+    );
+    assert(
+      jammedNuke.events.some((e) => e.type === 'cancelled' && e.reason === 'Target jammed by a signal blocker'),
+      'Signal blocker must jam nuclear targeting within its 3x3 area'
+    );
+    assert.strictEqual(jammedNuke.nextStateData.players['p2'].health, 5, 'Jammed nuke deals no damage');
+    assert.strictEqual(jammedNuke.nextStateData.players['p1'].points, 11, 'Jammed nuke spends no points');
+
+    const destroyedState: GameStateData = JSON.parse(JSON.stringify(jammedState));
+    destroyedState.players['p2'].x = 15;
+    destroyedState.players['p2'].y = 15;
+    const destroyedJammer = destroyedState.buildings.find((b) => b.type === 'signal_blocker');
+    if (destroyedJammer) destroyedJammer.x = 10;
+    const destroyJammer = { ...launchAction, data: { ...launchAction.data, x: 12, y: 10 } };
+    const destroyedNuke = GameEngine.resolveRound(
+      destroyedState,
+      [destroyJammer],
+      3011,
+      25,
+      undefined,
+      undefined,
+      5,
+      undefined,
+      5
+    );
+    assert(destroyedNuke.events.some((e) => e.type === 'nuke_launch'), 'Tile outside the jammer area is targetable');
+    assert(
+      destroyedNuke.events.some((e) => e.type === 'building_destroyed' && e.buildingType === 'signal_blocker'),
+      'A nearby nuclear blast must destroy a signal blocker'
+    );
+    assert(
+      !destroyedNuke.nextStateData.buildings.some((b) => b.id === 'jammer-1'),
+      'Destroyed signal blocker must be removed'
+    );
+
+    const buildSiloState: GameStateData = {
+      prioritySeed: 12345,
+      playerPriorityOrder: ['p1'],
+      players: {
+        p1: { id: 'p1', username: 'P1', avatarUrl: '', health: 3, points: 5, x: 5, y: 5, isAlive: true, peaceVote: 'no' },
+      },
+      buildings: [],
+    };
+    const buildSilo: ActionSubmission = {
+      id: 'a-build-silo',
+      gameId: 'g1',
+      day: 1,
+      playerId: 'p1',
+      priorityGroup: 3,
+      data: { actionType: 'build', buildingType: 'silo', x: 5, y: 6, orderIndex: 0 },
+    };
+    const builtSilo = GameEngine.resolveRound(buildSiloState, [buildSilo], 3012, 25).nextStateData;
+    const firstStage = builtSilo.buildings.find((b) => b.type === 'silo');
+    assert.strictEqual(firstStage?.stage, 1, 'New silos begin at scaffold stage 1');
+    assert.strictEqual(firstStage?.isArmed, false, 'New silos are not armed immediately');
+
+    const secondStage = GameEngine.resolveRound(
+      builtSilo,
+      [],
+      3013,
+      25,
+      undefined,
+      undefined,
+      2
+    ).nextStateData;
+    assert.strictEqual(secondStage.buildings.find((b) => b.type === 'silo')?.stage, 2, 'Scaffold stage 1 advances to stage 2');
+
+    const armedSilo = GameEngine.resolveRound(
+      secondStage,
+      [],
+      3014,
+      25,
+      undefined,
+      undefined,
+      3
+    ).nextStateData;
+    assert.strictEqual(armedSilo.buildings.find((b) => b.type === 'silo')?.isArmed, true, 'Scaffold stage 2 arms the silo');
+    assert.strictEqual(armedSilo.buildings.find((b) => b.type === 'silo')?.stage, undefined, 'Armed silos have no scaffold stage');
+
+    const legacyState: GameStateData = JSON.parse(JSON.stringify(buildSiloState));
+    legacyState.buildings.push({ id: 'legacy-silo', type: 'silo', ownerId: 'p1', x: 5, y: 6, health: 1, isArmed: false });
+    const legacyArmed = GameEngine.resolveRound(
+      legacyState,
+      [],
+      3015,
+      25,
+      undefined,
+      undefined,
+      2
+    ).nextStateData;
+    assert.strictEqual(legacyArmed.buildings.find((b) => b.id === 'legacy-silo')?.isArmed, true, 'Legacy unarmed silos still become armed');
+    console.log('  Passed: Attack modes, nuke unlock, signal blockers and silo progression work.');
   }
 
   console.log('\nAll Game Engine tests passed successfully! [18/18]');

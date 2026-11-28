@@ -1,12 +1,20 @@
-import React, { useState, useRef, useEffect, useLayoutEffect } from 'react';
+import React, { useState, useRef, useEffect, useLayoutEffect, forwardRef, useImperativeHandle } from 'react';
 import { Maximize2, ZoomIn, ZoomOut, Crosshair, Footprints, Eye, EyeOff } from 'lucide-react';
-import { GameStateData, Player, Building, BuildingType, ActionData } from '../types/game';
+import {
+  ActionData,
+  ActionMode,
+  Building,
+  BuildingType,
+  GameStateData,
+  Player,
+} from '../types/game';
 import {
   GAME_RULES,
   DEFAULT_PLAYER_HEALTH,
   NUKE_BLAST_OFFSETS,
   getBankClaimValue,
   isSquareInPlayerRange,
+  isTileNukeBlocked,
 } from '../game/rules';
 import { ParticleLayer } from './ParticleLayer';
 import { useI18n } from '../i18n';
@@ -31,6 +39,12 @@ const BUILDING_ICON_SRC: Record<BuildingType, string> = {
   outpost: '/assets/buildings/outpost.svg',
   silo: '/assets/buildings/silo.svg',
   bank: '/assets/buildings/bank.svg',
+  signal_blocker: '/assets/buildings/signal-blocker.svg',
+};
+
+const SILO_STAGE_ICON_SRC: Record<1 | 2, string> = {
+  1: '/assets/buildings/silo-scaffold-1.svg',
+  2: '/assets/buildings/silo-scaffold-2.svg',
 };
 
 const MINE_EXPLOSION_GIF = '/assets/explosions/mine.gif';
@@ -52,10 +66,24 @@ interface Explosion {
   y: number;
 }
 
+export interface TileBounds {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+export interface GridMapHandle {
+  focusOnArea: (bounds: TileBounds, options?: { paddingTiles?: number }) => void;
+}
+
 interface GridMapProps {
   state: GameStateData | null;
   currentPlayer: Player | null;
   selectedActionType?: string | null;
+  selectedActionMode?: ActionMode | null;
+  nukeUnlockDay?: number;
+  currentDay?: number;
   onTileClick: (x: number, y: number) => void;
   onSelectSilo?: (silo: Building) => void;
   selectedNukeSiloId?: string | null;
@@ -75,10 +103,13 @@ interface GridMapProps {
   topInset?: number;
 }
 
-export const GridMap: React.FC<GridMapProps> = ({
+export const GridMap = forwardRef<GridMapHandle, GridMapProps>(({
   state,
   currentPlayer,
   selectedActionType,
+  selectedActionMode = null,
+  nukeUnlockDay = 1,
+  currentDay = 1,
   onTileClick,
   onSelectSilo,
   selectedNukeSiloId = null,
@@ -96,7 +127,7 @@ export const GridMap: React.FC<GridMapProps> = ({
   plannedActions = [],
   isPlayback = false,
   topInset = 0,
-}) => {
+}, ref) => {
   const { t, language } = useI18n();
   const upper = (value: string) =>
     value.toLocaleUpperCase(language === 'tr' ? 'tr-TR' : 'en-US');
@@ -121,6 +152,7 @@ export const GridMap: React.FC<GridMapProps> = ({
   zoomRef.current = zoom;
   // Pending zoom anchor (viewport point + content fraction to keep in place)
   const anchorRef = useRef<{ px: number; py: number; fx: number; fy: number } | null>(null);
+  const focusTargetRef = useRef<{ x: number; y: number } | null>(null);
   // Active mouse-drag pan state (desktop)
   const dragRef = useRef<{
     startX: number;
@@ -194,13 +226,17 @@ export const GridMap: React.FC<GridMapProps> = ({
   const actualPlayerPos = currentPlayer ? { x: currentPlayer.x, y: currentPlayer.y } : null;
   const effectivePlayerPos = ghostPosition || actualPlayerPos;
 
-  const isRangeAction =
-    selectedActionType === 'attack' ||
-    selectedActionType === 'build' ||
-    selectedActionType === 'send_points';
-  const isGhostRangeAction = selectedActionType === 'attack';
+  const isRangedAttack =
+    selectedActionType === 'attack' && selectedActionMode !== 'out_of_range';
+  const isRangedTransfer =
+    selectedActionType === 'send_points' && selectedActionMode !== 'out_of_range';
+  const isOutOfRangeAttack =
+    selectedActionType === 'attack' && selectedActionMode === 'out_of_range';
+  const isRangeAction = isRangedAttack || isRangedTransfer || selectedActionType === 'build';
+  const isGhostRangeAction = isRangedAttack;
   const isMoveAction = selectedActionType === 'move';
   const isNukeAction = selectedActionType === 'launch_nuke';
+  const isNukeLocked = isNukeAction && currentDay < nukeUnlockDay;
   const hasActiveAction = Boolean(selectedActionType);
 
   // Zoom anchored to a viewport point (cursor / pinch midpoint / view center)
@@ -271,6 +307,56 @@ export const GridMap: React.FC<GridMapProps> = ({
     });
     return () => window.cancelAnimationFrame(frame);
   }, [topInset]);
+
+  const focusOnArea = (
+    bounds: TileBounds,
+    options: { paddingTiles?: number } = {}
+  ) => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    const padding = Math.max(0, options.paddingTiles ?? 2);
+    const minX = Math.max(1, Math.min(bounds.minX, bounds.maxX) - padding);
+    const maxX = Math.min(GRID_SIZE, Math.max(bounds.minX, bounds.maxX) + padding);
+    const minY = Math.max(1, Math.min(bounds.minY, bounds.maxY) - padding);
+    const maxY = Math.min(GRID_SIZE, Math.max(bounds.minY, bounds.maxY) + padding);
+
+    const left = LABELS_LEFT + (minX - 1) * CELL_SIZE;
+    const right = LABELS_LEFT + maxX * CELL_SIZE;
+    const top = LABELS_TOP + (minY - 1) * CELL_SIZE;
+    const bottom = LABELS_TOP + maxY * CELL_SIZE;
+    const width = Math.max(CELL_SIZE, right - left);
+    const height = Math.max(CELL_SIZE, bottom - top);
+    const usableWidth = Math.max(180, container.clientWidth - 48);
+    const usableHeight = Math.max(180, container.clientHeight - topInset - 48);
+    const nextZoom = Math.max(
+      0.25,
+      Math.min(2.5, usableWidth / width, usableHeight / height)
+    );
+
+    focusTargetRef.current = {
+      x: ((left + right) / 2) * nextZoom,
+      y: ((top + bottom) / 2) * nextZoom,
+    };
+    zoomRef.current = nextZoom;
+    setSmoothZoom(false);
+    setZoom(nextZoom);
+
+    window.requestAnimationFrame(() => {
+      const target = focusTargetRef.current;
+      focusTargetRef.current = null;
+      const els = containerRef.current;
+      const wrapper = wrapperRef.current;
+      if (!target || !els || !wrapper) return;
+      const cRect = els.getBoundingClientRect();
+      const wRect = wrapper.getBoundingClientRect();
+      els.scrollLeft += wRect.left - cRect.left + target.x - els.clientWidth / 2;
+      els.scrollTop +=
+        wRect.top - cRect.top + target.y - (topInset + (els.clientHeight - topInset) / 2);
+    });
+  };
+
+  useImperativeHandle(ref, () => ({ focusOnArea }), [focusOnArea]);
 
   // Desktop: mouse wheel zooms the map, anchored at the cursor.
   useEffect(() => {
@@ -404,7 +490,7 @@ export const GridMap: React.FC<GridMapProps> = ({
 
   // Check if tile is in current player's actual 21-tile circular range
   const isTileInCurrentRange = (x: number, y: number) => {
-    if (!hasActiveAction || !showMyRange || !actualPlayerPos || !currentPlayer?.isAlive) return false;
+    if (!isRangeAction || !showMyRange || !actualPlayerPos || !currentPlayer?.isAlive) return false;
     return isSquareInPlayerRange(actualPlayerPos.x, actualPlayerPos.y, x, y, GRID_SIZE);
   };
 
@@ -537,6 +623,11 @@ export const GridMap: React.FC<GridMapProps> = ({
         {selectedTile && (
           <span className="font-mono text-emerald-400 bg-emerald-950/70 px-2 py-0.5 rounded border border-emerald-800 text-[11px]">
             {t('Target: ({x}, {y})', { x: selectedTile.x, y: selectedTile.y })}
+          </span>
+        )}
+        {isNukeLocked && (
+          <span className="font-mono text-red-300 bg-red-950/70 px-2 py-0.5 rounded border border-red-800 text-[10px]">
+            {t('NUKES LOCKED UNTIL DAY {day}', { day: nukeUnlockDay })}
           </span>
         )}
         {ghostPosition && (
@@ -746,12 +837,16 @@ export const GridMap: React.FC<GridMapProps> = ({
                   ghostPosition.x === x &&
                   ghostPosition.y === y;
                 const isFlashTile = flashTile?.x === x && flashTile?.y === y;
+                const isNukeBlockedTile =
+                  isNukeAction && isTileNukeBlocked(sourceBuildings, x, y);
 
                 const isSelectable = !hasActiveAction
                   ? false
                   : isMoveAction
                   ? moveCandidate
                   : isNukeAction
+                  ? !isNukeLocked && !isNukeBlockedTile
+                  : isOutOfRangeAttack
                   ? true
                   : inCurrentRange || inGhostRange;
 
@@ -770,6 +865,8 @@ export const GridMap: React.FC<GridMapProps> = ({
                     : 'bg-cyan-500/10 ring-1 ring-cyan-500/25';
                 } else if (moveCandidate) {
                   tileTone = 'bg-emerald-500/15 ring-1 ring-emerald-400/45 hover:bg-emerald-500/25';
+                } else if (isNukeBlockedTile) {
+                  tileTone = 'bg-amber-500/15 ring-1 ring-amber-400/50 hover:bg-amber-500/25';
                 } else if (inHoveredRange) {
                   tileTone = 'bg-red-500/15 ring-1 ring-red-500/30';
                 }
@@ -849,10 +946,15 @@ export const GridMap: React.FC<GridMapProps> = ({
                                 value: b.value ?? 1,
                                 claim: getBankClaimValue(b.value ?? 1),
                               })
-                            : t('{type} (HP: {hp})', {
-                                type: upper(t(b.type)),
-                                hp: b.health,
-                              })
+                            : b.type === 'silo' && !b.isArmed
+                              ? t('SILO SCAFFOLD STAGE {stage} — arms in {days} more day(s)', {
+                                  stage: b.stage ?? 1,
+                                  days: 3 - (b.stage ?? 1),
+                                })
+                              : t('{type} (HP: {hp})', {
+                                  type: upper(t(b.type)),
+                                  hp: b.health,
+                                })
                         }
                       >
                         {b.type === 'mine' && (
@@ -878,12 +980,14 @@ export const GridMap: React.FC<GridMapProps> = ({
                             title={
                               b.ownerId === currentPlayer?.id && b.isArmed && !b.isSpent
                                 ? t('READY SILO - click to target a nuke')
-                                : t('SILO (HP: {hp})', { hp: b.health })
+                                : !b.isArmed
+                                  ? t('SILO SCAFFOLD STAGE {stage}', { stage: b.stage ?? 1 })
+                                  : t('SILO (HP: {hp})', { hp: b.health })
                             }
                             className={`p-0.5 rounded border ${
                               b.isArmed
                                 ? 'bg-red-950/90 border-red-500/70'
-                                : 'bg-zinc-900/95 border-zinc-600'
+                                : 'bg-amber-950/70 border-amber-700/60'
                             } ${
                               b.id === selectedNukeSiloId
                                 ? 'ring-2 ring-amber-400 animate-pulse'
@@ -893,7 +997,11 @@ export const GridMap: React.FC<GridMapProps> = ({
                             }`}
                           >
                             <img
-                              src={BUILDING_ICON_SRC.silo}
+                              src={
+                                b.isArmed
+                                  ? BUILDING_ICON_SRC.silo
+                                  : SILO_STAGE_ICON_SRC[b.stage ?? 1]
+                              }
                               alt="silo"
                               draggable={false}
                               className="w-4 h-4 select-none"
@@ -929,6 +1037,19 @@ export const GridMap: React.FC<GridMapProps> = ({
                                 </div>
                               )}
                             </div>
+                          </div>
+                        )}
+                        {b.type === 'signal_blocker' && (
+                          <div
+                            className="p-0.5 rounded bg-cyan-950/80 border border-cyan-600/70"
+                            title={t('SIGNAL JAMMER — blocks nuclear targeting in a 3x3 area')}
+                          >
+                            <img
+                              src={BUILDING_ICON_SRC.signal_blocker}
+                              alt="signal blocker"
+                              draggable={false}
+                              className="w-4 h-4 select-none"
+                            />
                           </div>
                         )}
                       </div>
@@ -1286,4 +1407,4 @@ export const GridMap: React.FC<GridMapProps> = ({
       </div>
     </div>
   );
-};
+});

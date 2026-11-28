@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { ArrowRight, CheckCircle2, Sparkles } from 'lucide-react';
+import { ArrowRight, CheckCircle2, Play, Sparkles } from 'lucide-react';
 import { GameEngineEvent } from '../types/game';
 import { triggerNukeExplosionConfetti } from '../utils/visualEffects';
 import { useI18n } from '../i18n';
@@ -9,6 +9,8 @@ interface AnimationPlaybackModalProps {
   fromDay: number;
   toDay: number;
   autoPlay?: boolean;
+  isStaging?: boolean;
+  onStartStaged?: () => void;
   onEventStep: (event: GameEngineEvent | null, index: number) => void;
   onComplete: () => void;
 }
@@ -18,10 +20,13 @@ export const AnimationPlaybackModal: React.FC<AnimationPlaybackModalProps> = ({
   fromDay,
   toDay,
   autoPlay = false,
+  isStaging = false,
+  onStartStaged,
   onEventStep,
   onComplete,
 }) => {
   const { t } = useI18n();
+  const effectiveAutoPlay = autoPlay && !isStaging;
   const [currentIndex, setCurrentIndex] = useState(-1);
 
   const onEventStepRef = useRef(onEventStep);
@@ -37,13 +42,13 @@ export const AnimationPlaybackModal: React.FC<AnimationPlaybackModalProps> = ({
   }, [events]);
 
   useEffect(() => {
-    if (events.length === 0) {
+    if (!isStaging && events.length === 0) {
       onCompleteRef.current();
     }
-  }, [events]);
+  }, [events, isStaging]);
 
   useEffect(() => {
-    if (!autoPlay || events.length === 0) return;
+    if (!effectiveAutoPlay || events.length === 0) return;
     if (currentIndex >= events.length - 1) return;
 
     const next = currentIndex + 1;
@@ -61,13 +66,13 @@ export const AnimationPlaybackModal: React.FC<AnimationPlaybackModalProps> = ({
     );
 
     return () => clearTimeout(timer);
-  }, [autoPlay, events, currentIndex]);
+  }, [effectiveAutoPlay, events, currentIndex]);
 
   useEffect(() => {
-    if (!autoPlay || events.length === 0 || currentIndex < events.length - 1) return;
+    if (!effectiveAutoPlay || events.length === 0 || currentIndex < events.length - 1) return;
     const timer = setTimeout(() => onCompleteRef.current(), 1200);
     return () => clearTimeout(timer);
-  }, [autoPlay, events.length, currentIndex]);
+  }, [effectiveAutoPlay, events.length, currentIndex]);
 
   const currentEvent = currentIndex >= 0 ? events[currentIndex] : null;
   const isDone = currentIndex >= events.length - 1;
@@ -108,7 +113,9 @@ export const AnimationPlaybackModal: React.FC<AnimationPlaybackModalProps> = ({
 
         <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-3 min-h-[48px] flex items-center justify-between">
           <div className="text-xs text-zinc-200 font-medium">
-            {currentEvent ? (
+            {isStaging ? (
+              t('Position the map, then press Start when ready to play.')
+            ) : currentEvent ? (
               <span className="flex items-center gap-2">
                 <span className="font-mono text-amber-400 font-bold uppercase text-[10px] px-1.5 py-0.5 rounded bg-zinc-800">
                   {t(currentEvent.type.replace(/_/g, ' '))}
@@ -124,7 +131,16 @@ export const AnimationPlaybackModal: React.FC<AnimationPlaybackModalProps> = ({
         </div>
 
         <div className="flex items-center justify-end gap-2 pt-1">
-          {autoPlay ? (
+          {isStaging ? (
+            <button
+              type="button"
+              onClick={() => onStartStaged?.()}
+              className="min-h-11 px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold uppercase tracking-wider rounded-lg flex items-center gap-1.5 active:scale-[0.98]"
+            >
+              <Play className="w-4 h-4 fill-white" />
+              {t('Start Replay')}
+            </button>
+          ) : autoPlay ? (
             <div className="min-h-11 px-3 py-2 rounded-lg bg-zinc-800/70 text-amber-300 text-xs font-semibold flex items-center gap-1.5">
               <Sparkles className="w-4 h-4" />
               {t('Auto-playing full match replay...')}

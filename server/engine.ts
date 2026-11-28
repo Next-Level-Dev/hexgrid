@@ -9,20 +9,22 @@ import {
   GameEngineEvent,
   Building,
   BuildingType,
+  ActionModeKey,
   WinReason,
 } from '../src/types/game';
 import {
   GAME_RULES,
   MIN_COORD,
   DEFAULT_MAP_SIZE,
-  DEFAULT_MINE_LIMIT,
-  DEFAULT_MINE_LIMIT_INCREASE_DAYS,
-  DEFAULT_ASSASSINATION_COST,
-  ASSASSINATION_DAMAGE,
+  DEFAULT_NUKE_UNLOCK_DAY,
   createDefaultBuildingConfig,
+  createDefaultActionModes,
+  getActionMode,
+  getActionModeKey,
   getActionPriorityGroup,
   getFixedActionCost,
-  getMineLimitForDay,
+  getVariableActionCostPerUnit,
+  isTileNukeBlocked,
   NUKE_BLAST_OFFSETS,
   isSquareInPlayerRange,
   deterministicShuffle,
@@ -45,23 +47,11 @@ export class GameEngine {
     mapSize: number = DEFAULT_MAP_SIZE,
     enabledBuildings: Record<BuildingType, boolean> = createDefaultBuildingConfig(),
     maxHealth: number = GAME_RULES.MAX_HEALTH,
-    mineLimit: number = DEFAULT_MINE_LIMIT,
-    mineLimitIncreaseDays: number = DEFAULT_MINE_LIMIT_INCREASE_DAYS,
     roundDay: number = 1,
-    assassinationCost: number = DEFAULT_ASSASSINATION_COST
+    enabledActionModes: Record<ActionModeKey, boolean> = createDefaultActionModes(),
+    nukeUnlockDay: number = DEFAULT_NUKE_UNLOCK_DAY
   ): ResolutionResult {
     const events: GameEngineEvent[] = [];
-    const currentMineLimit = getMineLimitForDay(
-      mineLimit,
-      roundDay,
-      mineLimitIncreaseDays
-    );
-    const minesPlaced: Record<string, number> = {
-      ...(currentState.minesPlaced ?? {}),
-    };
-    for (const playerId of Object.keys(currentState.players)) {
-      minesPlaced[playerId] = minesPlaced[playerId] ?? 0;
-    }
 
     // Deep clone players and buildings
     const players: GameStateData['players'] = JSON.parse(
@@ -73,13 +63,17 @@ export class GameEngine {
 
     // 1. Advance building states at round transition:
     // - Surviving banks increase in value by +1 (max 5)
-    // - Unarmed silos built on earlier days become armed
     for (const b of buildings) {
       if (b.type === 'bank' && (b.value ?? 1) < GAME_RULES.BUILDINGS.bank.maxValue) {
         b.value = (b.value ?? 1) + GAME_RULES.BUILDINGS.bank.valueIncreasePerDay;
       }
       if (b.type === 'silo' && !b.isArmed) {
-        b.isArmed = true;
+        if (b.stage === 1) {
+          b.stage = 2;
+        } else {
+          b.isArmed = true;
+          b.stage = undefined;
+        }
       }
     }
 
@@ -180,11 +174,20 @@ export class GameEngine {
         continue;
       }
 
-      const fixedCost = getFixedActionCost(
-        actionType,
-        act.data.buildingType,
-        assassinationCost
-      );
+      const mode = getActionMode(act.data);
+      const modeKey = getActionModeKey(actionType, mode);
+      if (modeKey && !enabledActionModes[modeKey]) {
+        events.push({
+          id: uuidv4(),
+          type: 'cancelled',
+          playerId: actor.id,
+          reason: 'Action mode disabled for this game',
+          description: `${actor.username}'s ${actionType.replace(/_/g, ' ')} (${mode.replace(/_/g, ' ')}) was cancelled because that mode is disabled in this game`,
+        });
+        continue;
+      }
+
+      const fixedCost = getFixedActionCost(actionType, act.data.buildingType);
 
       // Point Validation
       if (fixedCost !== null) {
@@ -200,24 +203,27 @@ export class GameEngine {
         }
       }
 
-      // Variable action point calculation
+      let variableUnits = 0;
       let paidPoints = 0;
       if (fixedCost === null) {
-        const requested = Math.max(1, act.data.amount || 1);
-        if (actor.points >= requested) {
-          paidPoints = requested;
-        } else if (act.data.allowPartial && actor.points > 0) {
-          paidPoints = actor.points;
+        const costPerUnit = getVariableActionCostPerUnit(actionType, mode);
+        const requested = Math.max(1, Math.floor(act.data.amount || 1));
+        const affordableUnits = Math.floor(actor.points / costPerUnit);
+        if (affordableUnits >= requested) {
+          variableUnits = requested;
+        } else if (act.data.allowPartial && affordableUnits > 0) {
+          variableUnits = affordableUnits;
         } else {
           events.push({
             id: uuidv4(),
             type: 'cancelled',
             playerId: actor.id,
             reason: 'Insufficient points for variable-amount action',
-            description: `${actor.username} could not afford ${actionType} (${requested} pts requested, ${actor.points} available)`,
+            description: `${actor.username} could not afford ${actionType} (${requested * costPerUnit} pts requested, ${actor.points} available)`,
           });
           continue;
         }
+        paidPoints = variableUnits * costPerUnit;
       }
 
       // --- Priority 1: SEND POINTS ---
@@ -236,7 +242,10 @@ export class GameEngine {
           continue;
         }
 
-        if (!isSquareInPlayerRange(actor.x, actor.y, target.x, target.y, mapSize)) {
+        if (
+          mode === 'ranged' &&
+          !isSquareInPlayerRange(actor.x, actor.y, target.x, target.y, mapSize)
+        ) {
           events.push({
             id: uuidv4(),
             type: 'cancelled',
@@ -248,7 +257,7 @@ export class GameEngine {
         }
 
         actor.points -= paidPoints;
-        target.points += paidPoints;
+        target.points += variableUnits;
         events.push({
           id: uuidv4(),
           type: 'send_points',
@@ -258,9 +267,9 @@ export class GameEngine {
           fromY: actor.y,
           toX: target.x,
           toY: target.y,
-          amount: paidPoints,
-          partial: paidPoints < (act.data.amount || 1),
-          description: `${actor.username} transferred ${paidPoints} pt(s) to ${target.username}`,
+          amount: variableUnits,
+          partial: variableUnits < (act.data.amount || 1),
+          description: `${actor.username} transferred ${variableUnits} pt(s) to ${target.username} for ${paidPoints} pt(s)`,
         });
       }
 
@@ -365,22 +374,6 @@ export class GameEngine {
           continue;
         }
 
-        // Mines are limited per player for the whole game. Detonated or
-        // destroyed mines still count toward this lifetime total.
-        if (bType === 'mine') {
-          const used = minesPlaced[actor.id] ?? 0;
-          if (used >= currentMineLimit) {
-            events.push({
-              id: uuidv4(),
-              type: 'cancelled',
-              playerId: actor.id,
-              reason: 'Mine limit reached',
-              description: `${actor.username} has reached the mine limit (${used}/${currentMineLimit}) for Day ${roundDay}`,
-            });
-            continue;
-          }
-        }
-
         const cost = GAME_RULES.BUILDINGS[bType].cost;
         actor.points -= cost;
 
@@ -392,12 +385,10 @@ export class GameEngine {
           y: targetY,
           health: GAME_RULES.BUILDINGS[bType].health,
           isArmed: bType === 'silo' ? false : undefined,
+          stage: bType === 'silo' ? 1 : undefined,
           value: bType === 'bank' ? GAME_RULES.BUILDINGS.bank.initialValue : undefined,
         };
         buildings.push(newBuilding);
-        if (bType === 'mine') {
-          minesPlaced[actor.id] = (minesPlaced[actor.id] ?? 0) + 1;
-        }
 
         events.push({
           id: uuidv4(),
@@ -573,63 +564,6 @@ export class GameEngine {
         }
       }
 
-      // --- Priority 5: ASSASSINATE ---
-      else if (actionType === 'assassinate') {
-        if (assassinationCost <= 0) {
-          events.push({
-            id: uuidv4(),
-            type: 'cancelled',
-            playerId: actor.id,
-            reason: 'Assassination is disabled',
-            description: `${actor.username}'s assassination was cancelled: the action is disabled in this game`,
-          });
-          continue;
-        }
-
-        const targetId = act.data.targetPlayerId;
-        const target = targetId ? players[targetId] : null;
-
-        if (!target || !target.isAlive || target.id === actor.id) {
-          events.push({
-            id: uuidv4(),
-            type: 'cancelled',
-            playerId: actor.id,
-            reason: 'Assassination target unavailable',
-            description: `${actor.username}'s assassination was cancelled: target is unavailable`,
-          });
-          continue;
-        }
-
-        actor.points -= assassinationCost;
-        target.health = Math.max(0, target.health - ASSASSINATION_DAMAGE);
-
-        events.push({
-          id: uuidv4(),
-          type: 'attack',
-          playerId: actor.id,
-          targetPlayerId: target.id,
-          fromX: actor.x,
-          fromY: actor.y,
-          toX: target.x,
-          toY: target.y,
-          amount: assassinationCost,
-          damage: ASSASSINATION_DAMAGE,
-          description: `${actor.username} assassinated ${target.username} for ${ASSASSINATION_DAMAGE} damage (${assassinationCost} pt)`,
-        });
-        events.push({
-          id: uuidv4(),
-          type: 'damage',
-          playerId: target.id,
-          fromX: target.x,
-          fromY: target.y,
-          damage: ASSASSINATION_DAMAGE,
-          description: `${target.username} sustained ${ASSASSINATION_DAMAGE} damage (${target.health}/${maxHealth} HP remaining)`,
-        });
-        if (target.health <= 0) {
-          recordDeath(target, `assassinated by ${actor.username}`);
-        }
-      }
-
       // --- Priority 5: ATTACK ---
       else if (actionType === 'attack') {
         const targetX = act.data.x;
@@ -646,9 +580,28 @@ export class GameEngine {
           continue;
         }
 
-        // Check range from player's ACTUAL position at execution time
-        // If movement was blocked, the player stayed in place and the attack will cancel if out of reach!
-        if (!isSquareInPlayerRange(actor.x, actor.y, targetX, targetY, mapSize)) {
+        if (
+          !Number.isInteger(targetX) ||
+          !Number.isInteger(targetY) ||
+          targetX < MIN_COORD ||
+          targetX > mapSize ||
+          targetY < MIN_COORD ||
+          targetY > mapSize
+        ) {
+          events.push({
+            id: uuidv4(),
+            type: 'cancelled',
+            playerId: actor.id,
+            reason: 'Target coordinate out of map bounds',
+            description: `${actor.username}'s strike at (${targetX}, ${targetY}) is outside the map`,
+          });
+          continue;
+        }
+
+        if (
+          mode === 'ranged' &&
+          !isSquareInPlayerRange(actor.x, actor.y, targetX, targetY, mapSize)
+        ) {
           events.push({
             id: uuidv4(),
             type: 'cancelled',
@@ -660,7 +613,7 @@ export class GameEngine {
         }
 
         actor.points -= paidPoints;
-        const damage = paidPoints * GAME_RULES.DAMAGE_PER_POINT;
+        const damage = variableUnits * GAME_RULES.DAMAGE_PER_POINT;
 
         events.push({
           id: uuidv4(),
@@ -738,6 +691,17 @@ export class GameEngine {
           continue;
         }
 
+        if (roundDay < nukeUnlockDay) {
+          events.push({
+            id: uuidv4(),
+            type: 'cancelled',
+            playerId: actor.id,
+            reason: `Nukes are locked until Day ${nukeUnlockDay}`,
+            description: `${actor.username}'s nuclear launch cancelled: nukes unlock on Day ${nukeUnlockDay}`,
+          });
+          continue;
+        }
+
         const targetX = act.data.x;
         const targetY = act.data.y;
         if (targetX === undefined || targetY === undefined) {
@@ -763,8 +727,19 @@ export class GameEngine {
             id: uuidv4(),
             type: 'cancelled',
             playerId: actor.id,
-            reason: 'Target coordinate out of map bounds',
-            description: `${actor.username}'s nuclear strike target (${targetX}, ${targetY}) is outside the map`,
+          reason: 'Target coordinate out of map bounds',
+          description: `${actor.username}'s nuclear strike target (${targetX}, ${targetY}) is outside the map`,
+        });
+          continue;
+        }
+
+        if (isTileNukeBlocked(buildings, targetX, targetY)) {
+          events.push({
+            id: uuidv4(),
+            type: 'cancelled',
+            playerId: actor.id,
+            reason: 'Target jammed by a signal blocker',
+            description: `${actor.username}'s nuclear strike at (${targetX}, ${targetY}) was jammed by a signal blocker`,
           });
           continue;
         }
@@ -876,7 +851,6 @@ export class GameEngine {
       playerPriorityOrder: nextPlayerOrder,
       players,
       buildings,
-      minesPlaced,
       events,
     };
 

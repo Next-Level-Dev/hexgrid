@@ -38,7 +38,7 @@ export interface Player {
   games: Record<string, PlayerGameMembership>;
 }
 
-export type BuildingType = 'mine' | 'outpost' | 'silo' | 'bank';
+export type BuildingType = 'mine' | 'outpost' | 'silo' | 'bank' | 'signal_blocker';
 
 export interface Building {
   id: string; // UUID
@@ -47,10 +47,18 @@ export interface Building {
   x: number;
   y: number;
   health: number;
-  isArmed?: boolean; // For nuclear silo: arms on Day D+1
+  isArmed?: boolean; // For nuclear silo: arms after both scaffolding stages
+  stage?: 1 | 2;     // Scaffolding stage for an unarmed silo
   value?: number;    // For bank: starts at 1, +1 each day up to 5
   isSpent?: boolean; // When silo launched or bank claimed
 }
+
+export type ActionMode = 'ranged' | 'out_of_range';
+export type ActionModeKey =
+  | 'transfer_ranged'
+  | 'transfer_out_of_range'
+  | 'attack_ranged'
+  | 'attack_out_of_range';
 
 export type ActionType =
   | 'send_points'
@@ -58,12 +66,12 @@ export type ActionType =
   | 'build'
   | 'move'
   | 'attack'
-  | 'assassinate'
   | 'claim_bank'
   | 'launch_nuke';
 
 export interface ActionData {
   actionType: ActionType;
+  mode?: ActionMode;
   targetPlayerId?: string;
   amount?: number;
   allowPartial?: boolean;
@@ -130,7 +138,6 @@ export interface GameStateData {
     peaceVote: 'yes' | 'no';
   }>;
   buildings: Building[];
-  minesPlaced?: Record<string, number>; // Lifetime mines placed per player (removed mines still count)
   events?: GameEngineEvent[]; // Authoritative events that created this state from previous day
 }
 
@@ -147,9 +154,8 @@ export interface GameRecord {
   playerHealth: number;
   rewardPool: number;
   enabledBuildings: Record<BuildingType, boolean>;
-  mineLimit: number;
-  mineLimitIncreaseDays: number;
-  assassinationCost: number;
+  enabledActionModes: Record<ActionModeKey, boolean>;
+  nukeUnlockDay: number;
 }
 
 export interface GameStateRecord {

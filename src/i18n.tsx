@@ -47,6 +47,20 @@ const tr: Record<string, string> = {
   'Auto-playing full match replay...': 'Tam maç tekrarı otomatik oynatılıyor...',
   'ROUND REPLAY: DAY {from} → DAY {to}': 'TUR TEKRARI: GÜN {from} → GÜN {to}',
   'Event {current} of {total}': 'Olay {current} / {total}',
+  'Give Up': 'Teslim Ol',
+  'Confirm Give Up': 'Teslim Olmayı Onayla',
+  'Give up and be eliminated for this match': 'Teslim ol ve bu maçtan elen',
+  'Failed to give up': 'Teslim olunamadı',
+  'Participating Operatives ({count})': 'Katılan Operatörler ({count})',
+  'Only selected operatives will spawn in the next game.': 'Yalnızca seçilen operatörler bir sonraki oyunda doğacak.',
+  'Select All': 'Tümünü Seç',
+  'Clear All': 'Tümünü Temizle',
+  'Select at least one operative before launching.': 'Başlatmadan önce en az bir operatör seçin.',
+  'Select at least one operative to spawn': 'Doğacak en az bir operatör seçin',
+  'Duplicate operatives cannot be selected': 'Aynı operatör birden fazla seçilemez',
+  'One or more selected operatives do not exist': 'Seçilen operatörlerden biri veya birkaçı mevcut değil',
+  'Start Replay': 'Tekrarı Başlat',
+  'Position the map, then press Start when ready to play.': 'Haritayı konumlandır, sonra oynatmaya hazır olduğunda Başlat\'a bas.',
 
   // Header
   'UNSTARTED': 'BAŞLAMADI',
@@ -123,8 +137,8 @@ const tr: Record<string, string> = {
   'Submit Now': 'Şimdi Gönder',
   'Battlefield Staging — Game Waiting to Start':
     'Savaş Alanı Hazırlığı — Oyun Başlamayı Bekliyor',
-  '{count} operative(s) registered. All players will spawn when the game is launched for Day 1.':
-    '{count} operatör kayıtlı. Oyun 1. Gün için başlatıldığında tüm oyuncular sahaya çıkar.',
+  '{count} operative(s) registered. Participants are selected in the Admin Console before Day 1 launches.':
+    '{count} operatör kayıtlı. Katılımcılar 1. Gün başlamadan önce Yönetici Konsolu\'ndan seçilir.',
   'Launch Day 1 via the Admin Console (header icon)':
     "1. Günü Yönetici Konsolu'ndan başlat (üst simge)",
   'Awaiting Administrator': 'Yönetici Bekleniyor',

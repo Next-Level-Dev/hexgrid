@@ -22,6 +22,8 @@ import {
   INVITE_MAX_AGE_MS,
 } from './auth';
 import {
+  ActionData,
+  ActionModeKey,
   ActionSubmission,
   Building,
   Player,
@@ -32,15 +34,15 @@ import {
 } from '../src/types/game';
 import {
   ALL_BUILDING_TYPES,
+  ALL_ACTION_MODE_KEYS,
   isValidMapSize,
   isValidPlayerHealth,
   isValidRewardPool,
-  isValidMineLimit,
-  isValidMineLimitIncreaseDays,
-  isValidAssassinationCost,
+  isValidNukeUnlockDay,
+  getActionMode,
+  getActionModeKey,
   getActionPriorityGroup,
-  getMineLimitForDay,
-  getNextMineLimitIncreaseDay,
+  isTileNukeBlocked,
 } from '../src/game/rules';
 
 export const apiRouter = Router();
@@ -60,6 +62,29 @@ function getHighestVisibleDay(game: { currentDay: number; phase: string }): numb
   if (!game || game.currentDay <= 0) return 0;
   if (game.phase === 'closed') return Math.max(1, game.currentDay - 1);
   return game.currentDay;
+}
+
+function isActionPlannable(
+  action: ActionData,
+  game: GameRecord,
+  state: GameStateData | null
+): boolean {
+  const mode = getActionMode(action);
+  const modeKey = getActionModeKey(action.actionType, mode);
+  if (modeKey && !game.enabledActionModes[modeKey]) return false;
+
+  if (action.actionType === 'build') {
+    return Boolean(action.buildingType && game.enabledBuildings[action.buildingType]);
+  }
+  if (action.actionType === 'claim_bank') return game.enabledBuildings.bank;
+  if (action.actionType === 'launch_nuke') {
+    if (!game.enabledBuildings.silo || game.currentDay < game.nukeUnlockDay) return false;
+    if (state && action.x !== undefined && action.y !== undefined) {
+      return !isTileNukeBlocked(state.buildings, action.x, action.y);
+    }
+    return true;
+  }
+  return true;
 }
 
 /**
@@ -125,18 +150,12 @@ function sanitizeStateForViewer(
   data: GameStateData,
   viewerId: string | undefined,
   mineOwners: Map<string, string>,
-  mineCounts: Map<string, number>,
   revealMines: boolean
 ): GameStateData {
-  const viewerMineCount = viewerId ? mineCounts.get(viewerId) ?? 0 : 0;
-  const minesPlaced: Record<string, number> = viewerId
-    ? { [viewerId]: viewerMineCount }
-    : {};
-
   // Once the game is over, mines are no longer secret and the full replay is
   // safe to reveal.
   if (revealMines) {
-    return { ...data, minesPlaced };
+    return data;
   }
 
   const buildings = data.buildings.filter(
@@ -183,7 +202,7 @@ function sanitizeStateForViewer(
     })
     .filter((event): event is GameEngineEvent => event !== null);
 
-  return { ...data, buildings, minesPlaced, events };
+  return { ...data, buildings, events };
 }
 
 // --- User & Session Info ---
@@ -399,15 +418,10 @@ apiRouter.get('/game/state/:day', (req: AuthenticatedRequest, res: Response) => 
   // board (including every mine) can be revealed for post-game replays.
   const viewerId = req.player?.id;
   const mineOwners = buildMineOwnerMap(game.id, requestedDay);
-  const mineCounts = new Map<string, number>();
-  for (const ownerId of mineOwners.values()) {
-    mineCounts.set(ownerId, (mineCounts.get(ownerId) ?? 0) + 1);
-  }
   const sanitizedState = sanitizeStateForViewer(
     stateRecord.data,
     viewerId,
     mineOwners,
-    mineCounts,
     game.phase === 'over'
   );
 
@@ -439,7 +453,10 @@ apiRouter.get('/game/actions', requireAuth, (req: AuthenticatedRequest, res: Res
     return;
   }
 
-  const actions = db.getPlayerActionsForDay(game.id, requestedDay, req.player!.id);
+  const state = db.getGameState(game.id, requestedDay);
+  const actions = db
+    .getPlayerActionsForDay(game.id, requestedDay, req.player!.id)
+    .filter((action) => isActionPlannable(action.data, game, state?.data ?? null));
   res.json({ actions });
 });
 
@@ -490,23 +507,71 @@ apiRouter.post('/game/actions', requireAuth, (req: AuthenticatedRequest, res: Re
       return;
     }
 
-    if (item.actionType === 'assassinate') {
-      if (game.assassinationCost <= 0) {
-        res.status(400).json({ error: 'Assassination is disabled in this game' });
-        return;
-      }
-      const targetPlayerId =
-        typeof item.targetPlayerId === 'string' ? item.targetPlayerId : '';
-      const target = targetPlayerId
-        ? currentState.data.players[targetPlayerId]
-        : undefined;
-      if (!target || !target.isAlive || targetPlayerId === req.player!.id) {
-        res.status(400).json({ error: 'Assassination target must be a living opponent' });
+    const mode = getActionMode(item);
+    const modeKey = getActionModeKey(item.actionType, mode);
+    if (modeKey && !game.enabledActionModes[modeKey]) {
+      res.status(400).json({ error: `${modeKey} mode is disabled in this game` });
+      return;
+    }
+
+    if (item.actionType === 'send_points' || item.actionType === 'attack') {
+      const amount = Number(item.amount);
+      if (!Number.isInteger(amount) || amount < 1) {
+        res.status(400).json({ error: 'Amount must be a whole number of 1 or greater' });
         return;
       }
     }
 
+    if (item.actionType === 'send_points') {
+      const targetPlayerId =
+        typeof item.targetPlayerId === 'string' ? item.targetPlayerId : '';
+      const target = targetPlayerId
+        ? currentState?.data.players[targetPlayerId]
+        : undefined;
+      if (!target || !target.isAlive || targetPlayerId === req.player!.id) {
+        res.status(400).json({ error: 'Transfer target must be a living opponent' });
+        return;
+      }
+      if (mode === 'ranged') {
+        const dx = Math.abs(target.x - playerSnap.x);
+        const dy = Math.abs(target.y - playerSnap.y);
+        if (dx > 2 || dy > 2 || (dx === 2 && dy === 2) || (dx === 0 && dy === 0)) {
+          res.status(400).json({ error: 'Ranged transfer target must be in your current range' });
+          return;
+        }
+      }
+    }
+
+    if (item.actionType === 'attack') {
+      const targetX = Number(item.x);
+      const targetY = Number(item.y);
+      if (
+        !Number.isInteger(targetX) ||
+        !Number.isInteger(targetY) ||
+        targetX < 1 ||
+        targetX > game.mapSize ||
+        targetY < 1 ||
+        targetY > game.mapSize
+      ) {
+        res.status(400).json({ error: 'Attack target must be a valid tile on the map' });
+        return;
+      }
+      if (mode === 'ranged') {
+        const dx = Math.abs(targetX - playerSnap.x);
+        const dy = Math.abs(targetY - playerSnap.y);
+        if (dx > 2 || dy > 2 || (dx === 2 && dy === 2) || (dx === 0 && dy === 0)) {
+          res.status(400).json({ error: 'Ranged attack target must be in your current range' });
+          return;
+        }
+      }
+    }
+
     if (item.actionType === 'launch_nuke') {
+      if (game.currentDay < game.nukeUnlockDay) {
+        res.status(400).json({ error: `Nukes are locked until Day ${game.nukeUnlockDay}` });
+        return;
+      }
+
       const buildingId = typeof item.buildingId === 'string' ? item.buildingId : '';
       const silo = buildingId
         ? currentState.data.buildings.find((b) => b.id === buildingId)
@@ -542,40 +607,10 @@ apiRouter.post('/game/actions', requireAuth, (req: AuthenticatedRequest, res: Re
         res.status(400).json({ error: 'Nuclear target must be a valid tile on the map' });
         return;
       }
-    }
-  }
-
-  // Enforce the lifetime mine limit at submission time as well as in the
-  // engine. Removed mines are reconstructed from all states up to today.
-  const plannedMineBuilds = rawActions.filter(
-    (item) => item.actionType === 'build' && item.buildingType === 'mine'
-  ).length;
-  if (plannedMineBuilds > 0) {
-    const mineOwners = buildMineOwnerMap(game.id, game.currentDay);
-    const mineCounts = new Map<string, number>();
-    for (const ownerId of mineOwners.values()) {
-      mineCounts.set(ownerId, (mineCounts.get(ownerId) ?? 0) + 1);
-    }
-    const used = Math.max(
-      mineCounts.get(req.player!.id) ?? 0,
-      currentState.data.minesPlaced?.[req.player!.id] ?? 0
-    );
-    const limit = getMineLimitForDay(
-      game.mineLimit,
-      game.currentDay,
-      game.mineLimitIncreaseDays
-    );
-    if (used + plannedMineBuilds > limit) {
-      const nextIncrease = getNextMineLimitIncreaseDay(
-        game.currentDay,
-        game.mineLimitIncreaseDays
-      );
-      res.status(400).json({
-        error: `Mine limit reached: ${used}/${limit} placed.${
-          nextIncrease ? ` The limit increases on Day ${nextIncrease}.` : ''
-        }`,
-      });
-      return;
+      if (isTileNukeBlocked(currentState?.data.buildings ?? [], targetX, targetY)) {
+        res.status(400).json({ error: 'Nuclear target is jammed by a signal blocker' });
+        return;
+      }
     }
   }
 
@@ -598,6 +633,10 @@ apiRouter.post('/game/actions', requireAuth, (req: AuthenticatedRequest, res: Re
         x: item.x !== undefined ? parseInt(item.x, 10) : undefined,
         y: item.y !== undefined ? parseInt(item.y, 10) : undefined,
         direction: item.direction,
+        mode:
+          actType === 'send_points' || actType === 'attack'
+            ? getActionMode(item)
+            : undefined,
         orderIndex: idx,
       },
     };
@@ -649,6 +688,15 @@ apiRouter.post('/game/vote', requireAuth, (req: AuthenticatedRequest, res: Respo
   db.savePlayer(player);
 
   res.json({ success: true, vote });
+});
+
+apiRouter.post('/game/give-up', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const result = gameService.giveUp(req.player!.id);
+  if (!result.success) {
+    res.status(400).json({ error: result.error || 'Failed to give up' });
+    return;
+  }
+  res.json({ success: true, game: result.game, endReason: result.endReason });
 });
 
 // --- Progress to Next Day Record ---
@@ -831,9 +879,9 @@ apiRouter.post('/admin/start-game', requireAdmin, (req: AuthenticatedRequest, re
     playerHealth,
     rewardPool,
     enabledBuildings,
-    mineLimit,
-    mineLimitIncreaseDays,
-    assassinationCost,
+    enabledActionModes,
+    nukeUnlockDay,
+    participantIds,
   } = req.body || {};
 
   if (mapSize !== undefined) {
@@ -866,30 +914,32 @@ apiRouter.post('/admin/start-game', requireAdmin, (req: AuthenticatedRequest, re
     }
   }
 
-  if (mineLimit !== undefined) {
-    const parsedMineLimit = Number(mineLimit);
-    if (!isValidMineLimit(parsedMineLimit)) {
-      res.status(400).json({ error: 'Mine limit must be a whole number between 0 and 99' });
-      return;
-    }
-  }
-
-  if (mineLimitIncreaseDays !== undefined) {
-    const parsedIncreaseDays = Number(mineLimitIncreaseDays);
-    if (!isValidMineLimitIncreaseDays(parsedIncreaseDays)) {
+  if (nukeUnlockDay !== undefined) {
+    const parsedNukeUnlockDay = Number(nukeUnlockDay);
+    if (!isValidNukeUnlockDay(parsedNukeUnlockDay)) {
       res.status(400).json({
-        error: 'Mine limit increase interval must be between 1 and 999 days',
+        error: 'Nuke unlock day must be a whole number between 1 and 999',
       });
       return;
     }
   }
 
-  if (assassinationCost !== undefined) {
-    const parsedAssassinationCost = Number(assassinationCost);
-    if (!isValidAssassinationCost(parsedAssassinationCost)) {
-      res.status(400).json({
-        error: 'Assassination cost must be a whole number between 0 and 99',
-      });
+  if (participantIds !== undefined) {
+    if (
+      !Array.isArray(participantIds) ||
+      participantIds.length === 0 ||
+      !participantIds.every((id) => typeof id === 'string')
+    ) {
+      res.status(400).json({ error: 'Select at least one operative to spawn' });
+      return;
+    }
+    if (new Set(participantIds).size !== participantIds.length) {
+      res.status(400).json({ error: 'Duplicate operatives cannot be selected' });
+      return;
+    }
+    const knownIds = new Set(db.getAllPlayers().map((p) => p.id));
+    if (!participantIds.every((id: string) => knownIds.has(id))) {
+      res.status(400).json({ error: 'One or more selected operatives do not exist' });
       return;
     }
   }
@@ -903,16 +953,23 @@ apiRouter.post('/admin/start-game', requireAdmin, (req: AuthenticatedRequest, re
     }
   }
 
+  const actionModeOverrides: Partial<Record<ActionModeKey, boolean>> = {};
+  if (enabledActionModes && typeof enabledActionModes === 'object') {
+    for (const key of ALL_ACTION_MODE_KEYS) {
+      if (typeof enabledActionModes[key] === 'boolean') {
+        actionModeOverrides[key] = enabledActionModes[key];
+      }
+    }
+  }
+
   const game = gameService.startNewGame({
     mapSize: mapSize !== undefined ? Number(mapSize) : undefined,
     playerHealth: playerHealth !== undefined ? Number(playerHealth) : undefined,
     rewardPool: rewardPool !== undefined ? Number(rewardPool) : undefined,
     enabledBuildings: buildingOverrides,
-    mineLimit: mineLimit !== undefined ? Number(mineLimit) : undefined,
-    mineLimitIncreaseDays:
-      mineLimitIncreaseDays !== undefined ? Number(mineLimitIncreaseDays) : undefined,
-    assassinationCost:
-      assassinationCost !== undefined ? Number(assassinationCost) : undefined,
+    enabledActionModes: actionModeOverrides,
+    nukeUnlockDay: nukeUnlockDay !== undefined ? Number(nukeUnlockDay) : undefined,
+    participantIds: participantIds as string[] | undefined,
   });
   res.json({ success: true, game });
 });
@@ -948,44 +1005,44 @@ apiRouter.patch('/admin/game/reward-pool', requireAdmin, (req: AuthenticatedRequ
   res.json({ success: true, game: result.game });
 });
 
-apiRouter.patch('/admin/game/mine-rules', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
-  const { mineLimit, mineLimitIncreaseDays } = req.body || {};
-  const parsedMineLimit = Number(mineLimit);
-  const parsedIncreaseDays = Number(mineLimitIncreaseDays);
-
-  if (!isValidMineLimit(parsedMineLimit)) {
-    res.status(400).json({ error: 'Mine limit must be a whole number between 0 and 99' });
-    return;
-  }
-  if (!isValidMineLimitIncreaseDays(parsedIncreaseDays)) {
-    res.status(400).json({
-      error: 'Mine limit increase interval must be between 1 and 999 days',
-    });
-    return;
-  }
-
-  const result = gameService.updateMineRules(parsedMineLimit, parsedIncreaseDays);
-  if (!result.success) {
-    res.status(400).json({ error: result.error });
-    return;
-  }
-  res.json({ success: true, game: result.game });
-});
-
 apiRouter.patch(
-  '/admin/game/assassination-cost',
+  '/admin/game/action-modes',
   requireAdmin,
   (req: AuthenticatedRequest, res: Response) => {
-    const parsedCost = Number(req.body?.assassinationCost);
+    const { modeKey, enabled } = req.body || {};
 
-    if (!isValidAssassinationCost(parsedCost)) {
+    if (!ALL_ACTION_MODE_KEYS.includes(modeKey)) {
+      res.status(400).json({ error: 'Unknown action mode' });
+      return;
+    }
+    if (typeof enabled !== 'boolean') {
+      res.status(400).json({ error: 'enabled must be a boolean' });
+      return;
+    }
+
+    const result = gameService.updateActionMode(modeKey as ActionModeKey, enabled);
+    if (!result.success) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.json({ success: true, game: result.game });
+  }
+);
+
+apiRouter.patch(
+  '/admin/game/nuke-unlock-day',
+  requireAdmin,
+  (req: AuthenticatedRequest, res: Response) => {
+    const parsedNukeUnlockDay = Number(req.body?.nukeUnlockDay);
+
+    if (!isValidNukeUnlockDay(parsedNukeUnlockDay)) {
       res.status(400).json({
-        error: 'Assassination cost must be a whole number between 0 and 99',
+        error: 'Nuke unlock day must be a whole number between 1 and 999',
       });
       return;
     }
 
-    const result = gameService.updateAssassinationCost(parsedCost);
+    const result = gameService.updateNukeUnlockDay(parsedNukeUnlockDay);
     if (!result.success) {
       res.status(400).json({ error: result.error });
       return;
